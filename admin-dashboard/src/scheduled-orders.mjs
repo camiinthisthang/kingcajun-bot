@@ -1,3 +1,4 @@
+import {reviewSchema,refundsFor} from './scheduled-reviews.mjs';
 import {randomUUID,createHash} from 'node:crypto';
 import {DateTime} from 'luxon';
 import {parseProjectFiles} from '@trigramco/ontolang';
@@ -30,12 +31,7 @@ export async function migrateScheduledOrders(db){await db.exec(`
  CREATE TABLE IF NOT EXISTS scheduled_checkouts(key TEXT PRIMARY KEY,phone TEXT NOT NULL,response JSONB NOT NULL);
  CREATE TABLE IF NOT EXISTS scheduled_chats(phone TEXT PRIMARY KEY,context JSONB NOT NULL,updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
  CREATE TABLE IF NOT EXISTS scheduled_executions(id BIGSERIAL PRIMARY KEY,reference TEXT NOT NULL,revision TEXT NOT NULL,input JSONB NOT NULL,before_snapshot JSONB NOT NULL,after_snapshot JSONB NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT now());
-  CREATE TABLE IF NOT EXISTS scheduled_cancellations (
-    order_id UUID PRIMARY KEY REFERENCES orders(id),
-    disposition TEXT NOT NULL CHECK (disposition IN
-      ('cancelled','refund_pending','reschedule','rescheduled','pickup_review')),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-  );
+ ${reviewSchema}
  ALTER TABLE delivery_windows ADD COLUMN IF NOT EXISTS scheduled_kind TEXT;
  CREATE OR REPLACE FUNCTION guard_scheduled_capacity() RETURNS trigger LANGUAGE plpgsql AS $$
  DECLARE day DATE; used INTEGER; booking RECORD; other_group RECORD;
@@ -170,13 +166,28 @@ async function saveScheduledCheckout(tx,prepared,orderId,phone,key,response,repl
  await tx.query('INSERT INTO scheduled_checkouts(key,phone,response) VALUES($1,$2,$3::jsonb)',[key,phone,JSON.stringify(response)]);
  await tx.query('INSERT INTO scheduled_executions(reference,revision,input,before_snapshot,after_snapshot) VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb)',[orderId,decision.revision,JSON.stringify(decision.input),JSON.stringify(decision.before),JSON.stringify(decision.result.snapshot)]);
 }
+const dispatchFields = `b.lat,b.lng, o.delivery_coverage->'locationConfirmation'->>'status' AS location_status,
+    o.delivery_coverage->'dispatchLocation' AS saved_pin, o.delivery_address, b.address`;
+function pinReady(row) {
+  if (!validPoint(row) || ['needs_correction','awaiting_customer'].includes(row.location_status)) return false;
+  if (row.delivery_address !== row.address) return false;
+  return !row.saved_pin || (row.saved_pin.lat === row.lat && row.saved_pin.lng === row.lng);
+}
+
 export async function readScheduledGroups(db,date){
  const now=new Date().toISOString(),{groups,nightly}=await schedulingState(db,date,now);
  const rows=(await db.query(`SELECT b.group_id,b.kind,b.starts_at,o.public_id,o.status,
-  o.total_cop,o.delivery_address,c.display_name,c.phone_e164,
+  o.total_cop,${dispatchFields},c.display_name,c.phone_e164,
+  (SELECT ends_at FROM delivery_windows WHERE id=o.delivery_window_id) AS promised_end,
   (SELECT disposition FROM scheduled_cancellations WHERE order_id=o.id) AS disposition,
   (SELECT json_agg(json_build_object('name',l.item_name_snapshot,'quantity',l.quantity)) FROM order_line_items l WHERE l.order_id=o.id) AS items FROM scheduled_bookings b JOIN orders o ON o.id=b.order_id JOIN customers c ON c.id=o.customer_id WHERE (b.starts_at AT TIME ZONE 'America/Bogota')::date=$1::date AND (b.kind='pickup' OR ${deliverySql('o')}) AND ${occupied}`,[date,now])).rows;
- return {date,nightly,limit:policy.night,pickups:rows.filter(o=>o.kind==='pickup'),groups:groups.map(g=>({...g,orders:rows.filter(o=>o.group_id===g.id)}))};
+ const orders=rows.map(row=>{
+   const pinConfirmed=pinReady(row);
+   const {saved_pin,address,...order}=row;
+   return {...order,pinConfirmed};
+ });
+ const refunds=await refundsFor(db,date);
+ return {date,nightly,limit:policy.night,refunds,pickups:orders.filter(o=>o.kind==='pickup'),groups:groups.map(g=>({...g,orders:orders.filter(o=>o.group_id===g.id)}))};
 }
 export async function transitionScheduledGroup(db,id,action,actor,ready=false){
  if(!actor?.id||!actor.roles?.includes('Dispatcher'))throw Object.assign(Error('Solo el equipo autorizado puede despachar.'),{status:403});
@@ -186,12 +197,12 @@ export async function transitionScheduledGroup(db,id,action,actor,ready=false){
   if(!['dispatch','return'].includes(action))fail('Acción inválida.');
   const busy=(await tx.query("SELECT id FROM scheduled_groups WHERE driver=$1 AND state='out' AND id<>$2",[g.driver,id])).rowCount>0;
   const now=new Date();
-  const orders=(await tx.query(`SELECT o.status,o.total_cop,(SELECT COALESCE(sum(p.amount_cop),0) FROM payments p WHERE p.order_id=o.id AND p.status='confirmed') AS paid FROM scheduled_bookings b JOIN orders o ON o.id=b.order_id WHERE b.group_id=$1 AND ${deliverySql('o')} AND ${occupied}`,[id,now.toISOString()])).rows;
-  const fields={status:g.state,driverAvailable:!busy,departureDue:new Date(g.starts_at)<=now,ordersReady:ready===true&&orders.length>0&&orders.every(o=>o.status==='confirmed'&&Number(o.paid)>=o.total_cop)};
+  const orders=(await tx.query(`SELECT o.status,o.total_cop,${dispatchFields},(SELECT COALESCE(sum(p.amount_cop),0) FROM payments p WHERE p.order_id=o.id AND p.status='confirmed') AS paid FROM scheduled_bookings b JOIN orders o ON o.id=b.order_id WHERE b.group_id=$1 AND ${deliverySql('o')} AND ${occupied}`,[id,now.toISOString()])).rows;
+  const fields={status:g.state,driverAvailable:!busy,departureDue:new Date(g.starts_at)<=now,ordersReady:ready===true&&orders.length>0&&orders.every(o=>pinReady(o)&&o.status==='confirmed'&&Number(o.paid)>=o.total_cop)};
   const before={instances:[{id:actor.id,type:'Person',fields:{name:actor.name??actor.id},holdings:['Dispatcher']},{id:g.id,type:'Trip',fields}],now:now.toISOString()};
   const input={story:action==='dispatch'?'Dispatcher dispatches Trip':'Dispatcher returns Trip',actor:actor.id,object:g.id};
   const result=executeStory(compiled.model,before,input);
-  if(!result.committed)fail('No se puede despachar: revisa la hora, el pago, la preparación y que el conductor haya regresado.');
+  if(!result.committed)fail('No se puede despachar: revisa la hora, el pago, la ubicación, la preparación y que el conductor haya regresado.');
   await tx.query(action==='dispatch'?"UPDATE scheduled_groups SET state='out',departed_at=now() WHERE id=$1":"UPDATE scheduled_groups SET state='returned',returned_at=now() WHERE id=$1",[id]);
   await tx.query('INSERT INTO scheduled_executions(reference,revision,input,before_snapshot,after_snapshot) VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb)',[id,compiled.revision,JSON.stringify(input),JSON.stringify(before),JSON.stringify(result.snapshot)]);
   return {id,state:action==='dispatch'?'out':'returned'};

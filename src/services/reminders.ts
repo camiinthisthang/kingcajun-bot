@@ -1,3 +1,4 @@
+import {deliverWebsiteReceipt,recoverWebsiteReceipts} from './website-receipts.js';
 import { expireHolds } from './orders.js';
 import {DateTime} from 'luxon';
 import {locationCheck} from '../../admin-dashboard/src/location-confirmation.mjs';
@@ -13,13 +14,6 @@ import { windowLabel } from '../lib/format.js';
 import { allowedWhatsAppNumbers, publicBotOpen } from '../lib/bot-access.js';
 import {reminderButtons,reminderButtonTemplateText} from './reminder-actions.js';
 
-type WebsiteReceipt = {
-  id: string;
-  phone_e164: string;
-  public_id: string;
-  attempts: number;
-};
-
 export class ReminderService {
   private running = false;
   constructor(private readonly db: Db, private readonly provider: WhatsAppProvider, private readonly cfg: Config) {}
@@ -34,47 +28,8 @@ export class ReminderService {
     return !!latest && Date.parse(latest) > +now - 23*3600000 && Date.parse(latest) <= +now + 60000;
   }
 
-  private async deliverWebsiteReceipt(receipt: WebsiteReceipt, now: Date) {
-    const sessionOpen = await this.customerSessionOpen(receipt.phone_e164, now);
-    const needsTemplate = !sessionOpen && this.cfg.WHATSAPP_PROVIDER !== 'demo';
-    if (!this.provider.sendProgress || (needsTemplate && !this.cfg.WHATSAPP_PROGRESS_TEMPLATE?.trim())) {
-      // No send attempted. Let the next poll pick up a newly configured
-      // template or an inbound message, without consuming the retry budget.
-      await this.db.query(`UPDATE message_outbox SET due_at=$2,last_error=$3
-        WHERE id=$1 AND status='pending' AND due_at<=$4`,
-        [receipt.id, new Date(+now+60000).toISOString(), 'Falta configurar la plantilla de seguimiento de WhatsApp.', now.toISOString()]);
-      return false;
-    }
-
-    const claim = (await this.db.query<{body: string}>(`UPDATE message_outbox m
-      SET status='sending', attempts=m.attempts+1
-      FROM orders o WHERE m.id=$1 AND m.status='pending' AND m.due_at<=$2
-        AND m.order_id=o.id AND m.customer_id=o.customer_id AND o.status='confirmed'
-      RETURNING m.body`, [receipt.id, now.toISOString()])).rows[0];
-    if (!claim) return false;
-
-    // The utility template takes a reference and one line of status text.
-    const text = claim.body.replace(receipt.public_id, '').replace(/\s+/g, ' ').trim();
-    let result;
-    try {
-      result = await this.provider.sendProgress(receipt.phone_e164, claim.body, [receipt.public_id, text], sessionOpen);
-    } catch (error) {
-      // As in the progress worker, a lost response may mean delivery succeeded.
-      // Only a definite refusal can return this receipt to the pending queue.
-      const failure = error as {retrySafe?: boolean; code?: string};
-      const safe = failure?.retrySafe === true || failure?.code === 'template_missing';
-      const next = new Date(+now + Math.min(30, 2 ** receipt.attempts)*60000);
-      await this.db.query(`UPDATE message_outbox SET status=$2, due_at=$3, last_error=$4
-        WHERE id=$1 AND status='sending'`, [receipt.id, safe ? 'pending' : 'failed', next.toISOString(),
-        safe ? 'WhatsApp no aceptó el envío. Se reprogramó la confirmación.' : 'No se pudo verificar el envío de la confirmación por WhatsApp.']);
-      return false;
-    }
-    await this.db.query(`UPDATE message_outbox SET status='sent', provider_message_id=$2, sent_at=$3, last_error=NULL
-      WHERE id=$1 AND status='sending'`, [receipt.id, result.messageId, new Date().toISOString()]);
-    return true;
-  }
-
-  async runDue(now=new Date()) {
+  async runDue(asOf?: Date) {
+    const now = asOf ?? new Date();
     if (this.cfg.BOT_MODE !== 'ordering' || this.running) return { sent: 0 };
     this.running = true;
     let sent = 0;
@@ -85,6 +40,7 @@ export class ReminderService {
       }
       try { sent+=await runQueuedOrderInvitations(this.db,this.cfg,now); }
       catch(error){ console.error('Queued invitation check failed',error instanceof Error?error.message:String(error)); }
+      await recoverWebsiteReceipts(this.db,now);
       // Chat receipts use the original session limit. Website confirmations
       // can still use the utility template up to the scheduled service time.
       const receipts=(await this.db.query<any>(`WITH receipts AS (
@@ -119,7 +75,11 @@ export class ReminderService {
         }
         if(receipt.kind!=='staff_order_confirmation'&&await isChatPaused(this.db,receipt.phone_e164,now))continue;
         if(receipt.website){
-          if(await this.deliverWebsiteReceipt(receipt,now))sent++;
+          const checkedAt = asOf ?? new Date();
+          const sessionOpen = await this.customerSessionOpen(receipt.phone_e164,checkedAt);
+          const missingTemplate = !sessionOpen && this.cfg.WHATSAPP_PROVIDER!=='demo'
+            && !this.cfg.WHATSAPP_PROGRESS_TEMPLATE?.trim();
+          if(await deliverWebsiteReceipt(this.db,this.provider,receipt,checkedAt,sessionOpen,missingTemplate))sent++;
           continue;
         }
         const claim=await this.db.query("UPDATE message_outbox SET status='sending',attempts=attempts+1 WHERE id=$1 AND status IN ('failed','pending') RETURNING id",[receipt.id]);if(!claim.rowCount)continue;

@@ -1,3 +1,4 @@
+import { stopOrderMessages } from '../../admin-dashboard/src/scheduled-reviews.mjs';
 import type { DateTime } from 'luxon';
 import type { DbClient } from '../db/index.js';
 
@@ -86,6 +87,6 @@ export async function cancelScheduled(
   await tx.query(`UPDATE orders SET status='cancelled', cancelled_at=$2, updated_at=$2,
       cancellation_reason=$3, refund_status=$4 WHERE id=$1`,
     [orderId, at, reason, disposition === 'refund_pending' ? 'pending' : null]);
-  await tx.query("UPDATE message_outbox SET status='cancelled' WHERE order_id=$1 AND status IN ('pending','failed')", [orderId]);
+  await stopOrderMessages(tx, orderId);
   return disposition;
 }

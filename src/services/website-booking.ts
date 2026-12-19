@@ -1,6 +1,7 @@
 import { checkStock } from '../../admin-dashboard/src/order-extras.mjs';
 import { restaurantAddress } from './restaurant-information.js';
 import { createHmac } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { DateTime } from 'luxon';
 import {
   availableScheduledTimes, localTime, policy, prepareScheduledCheckout,
@@ -41,13 +42,20 @@ async function review(tx: DbClient, input: Selection, now: DateTime<true>, confi
     if (localTime(input.startsAt).startOf('day') <= localTime(original.startsAt).startOf('day')) {
       refuse('choose_later_date');
     }
-    const route = destinationFor(original.destination, config.coverageRevision, input.startsAt);
+    // Re-check the same stop when the coverage map has changed. The website
+    // must obtain fresh evidence before requesting a new offer. Never migrate
+    // the saved decision or spend the credit on a different address.
+    const destination = input.destination ?? original.destination;
+    if (!isDeepStrictEqual(destination, { ...original.destination, coverage: destination.coverage })) {
+      refuse('review_destination');
+    }
+    const route = destinationFor(destination, config.coverageRevision, input.startsAt);
     return { ...route, original, menu: null };
   }
   const version = (await tx.query<{ version: number }>(
     'SELECT version FROM costing_state WHERE id=1 FOR SHARE')).rows[0]?.version ?? 0;
   if (version !== input.expectedMenuVersion) refuse('review_menu');
-  const items = await loadCartItems(tx, input.cart, true);
+  const items = await loadCartItems(tx, input.cart, true, 'website');
   // The scheduled catalog can be republished while its version is still zero.
   const menu = hash(items.sort((a,b) => a.id.localeCompare(b.id)));
   if (input.kind === 'delivery') {
@@ -89,7 +97,8 @@ export async function offers(tx: DbClient, input: Selection, config: Credentials
 
 export async function reserve(tx: DbClient, runtime: Runtime, commitment: Commitment,
                               config: Credentials, now: DateTime<true>) {
-  const { operationId, offer, ...selection } = commitment;
+  const { operationId, offer, holdUntil, ...selection } = { holdUntil: undefined as string | undefined, ...commitment };
+  if (holdUntil && Date.parse(holdUntil) <= now.toMillis()) refuse('expired_hold');
   const input = availability.parse(selection);
   if (Date.parse(offer.expiresAt) <= now.toMillis()) refuse('expired_offer');
   const result = await review(tx, input, now, config, true);
@@ -109,6 +118,10 @@ export async function reserve(tx: DbClient, runtime: Runtime, commitment: Commit
     await tx.query(`UPDATE scheduled_cancellations SET disposition='rescheduled' WHERE order_id=$1`, [bookingId]);
     await tx.query(`UPDATE orders SET status='confirmed',cancelled_at=NULL,cancellation_reason=NULL,
                     updated_at=$2 WHERE id=$1`, [bookingId, at]);
+    if ('bookingId' in input && input.destination) {
+      await tx.query('UPDATE website_bookings SET destination=$1::jsonb WHERE order_id=$2',
+        [JSON.stringify(input.destination), bookingId]);
+    }
     await runtime.paymentEvents.queueWebsiteReplacement(tx, bookingId, now);
     return receipt(tx, { customerId: input.customerId, bookingId }, now);
   }
@@ -124,6 +137,7 @@ export async function reserve(tx: DbClient, runtime: Runtime, commitment: Commit
     locationConfirmation: { status: 'confirmed', at, pointRevision: key }
   };
   const created = await runtime.orders.createWebsite(tx, {
+    holdUntil,
     phone: input.phone, displayName: input.displayName, idempotencyKey: key, cart: input.cart,
     fulfillmentType: input.kind, windowId: 'scheduled', deliveryAddress: scheduled.address,
     deliveryCoverage, fullPrepayment: true, expectedTotalCop: input.expectedTotalCop,

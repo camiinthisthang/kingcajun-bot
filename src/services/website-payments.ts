@@ -9,30 +9,54 @@ import { refuse } from './website-store.js';
 type WebsitePayment = z.infer<typeof payment>;
 type Outcome = 'confirmed' | 'review';
 
+function decision(bookingId: string, outcome: Outcome, reason: string | null) {
+  if (outcome === 'confirmed') return { bookingId, outcome };
+  // A timely flagged payment remains in review and continues occupying its
+  // original slot. A late receipt must never cause a second reservation.
+  return { bookingId, outcome, capacityHeld: reason === 'amount_mismatch' || reason === 'payment_review' };
+}
+
 // webhook_events retains each notification. A movement can have many notifications
 // but only one outcome, including when the booking has since changed.
 export const paymentSchema = `
-  CREATE TABLE IF NOT EXISTS website_payment_results (
-    provider_payment_id TEXT PRIMARY KEY,
-    order_id UUID NOT NULL REFERENCES orders(id),
+  CREATE TABLE IF NOT EXISTS website_checkouts (
+    order_id UUID PRIMARY KEY REFERENCES website_bookings(order_id),
     account TEXT NOT NULL,
-    reference TEXT NOT NULL,
-    amount_cop INTEGER NOT NULL CHECK (amount_cop > 0),
-    outcome TEXT NOT NULL CHECK (outcome IN ('confirmed','review')),
-    review_reason TEXT,
-    recorded_at TIMESTAMPTZ NOT NULL,
-    CHECK ((outcome = 'review') = (review_reason IS NOT NULL))
+    project TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    provider_reference TEXT NOT NULL,
+    total_cop INTEGER NOT NULL CHECK (total_cop > 0),
+    expires_at TIMESTAMPTZ NOT NULL,
+    UNIQUE (project, operation),
+    UNIQUE (project, subject),
+    UNIQUE (account, provider_reference)
   );
-  CREATE INDEX IF NOT EXISTS website_payment_results_order_idx ON website_payment_results(order_id);
-  CREATE UNIQUE INDEX IF NOT EXISTS website_one_confirmed_payment ON website_payment_results(order_id)
-    WHERE outcome='confirmed';
 `;
 
 // The authenticated payment endpoint holds the scheduling lock for this transaction.
 export async function recordWebsitePayment(tx: DbClient, service: PaymentService, input: WebsitePayment, now: DateTime) {
   const bookingId = input.bookingId.toLowerCase();
-  const { account, providerPaymentId, eventId, reference, amountCop, status, currency } = input;
-  const payload = JSON.stringify({ bookingId, account, providerPaymentId, eventId, reference, amountCop, status, currency });
+  const { account, project, providerReference, providerPaymentId, eventId, reference, amountCop, status, currency } = input;
+  // Check the original terms even on replay. A matching late, cancelled or
+  // short payment still needs to be recorded for staff to reconcile.
+  const booking = (await tx.query<{reference: string; bound: boolean; order_status: string; already_received: boolean}>(`
+    SELECT p.reference, x.order_id IS NOT NULL AS bound, o.status AS order_status,
+           EXISTS (SELECT 1 FROM payments WHERE order_id=o.id AND status IN ('confirmed','amount_mismatch'))
+           OR EXISTS (SELECT 1 FROM website_payment_results WHERE order_id=o.id) AS already_received
+    FROM website_bookings b JOIN orders o ON o.id=b.order_id
+    JOIN payments p ON p.order_id=o.id AND p.provider='bold' AND p.reference=o.payment_reference
+    LEFT JOIN website_checkouts x ON x.order_id=b.order_id
+      AND x.account=$2 AND x.project=$3 AND x.provider_reference=$4
+      AND x.total_cop=o.total_cop AND x.total_cop=p.amount_cop AND x.expires_at=o.payment_expires_at
+    WHERE b.order_id=$1 FOR UPDATE OF o,p
+  `, [bookingId, account, project, providerReference])).rows[0];
+  if (!booking) refuse('not_found', 404);
+  if (!booking.bound || booking.reference !== reference) refuse('payment_conflict');
+
+  const payload = JSON.stringify({ bookingId, account, project, providerReference,
+    providerPaymentId, eventId, reference, amountCop, status, currency,
+    ...(input.reviewRequired && {reviewRequired:true}) });
   const at = now.toUTC().toISO();
   const claimed = await tx.query(`
     INSERT INTO webhook_events (id, provider, provider_event_id, payload_json, received_at, processed_at)
@@ -41,40 +65,29 @@ export async function recordWebsitePayment(tx: DbClient, service: PaymentService
   `, [randomUUID(), eventId, payload, at]);
   if (!claimed.rowCount) {
     const sameEvent = await tx.query(`
-      SELECT 1 FROM webhook_events WHERE provider='bold' AND provider_event_id=$1 AND payload_json=$2::jsonb
+      SELECT 1 FROM webhook_events WHERE provider='bold' AND provider_event_id=$1
+        AND (payload_json=$2::jsonb OR payload_json=($2::jsonb - 'project' - 'providerReference'))
     `, [eventId, payload]);
     if (!sameEvent.rowCount) refuse('payment_conflict');
   }
 
-  const prior = (await tx.query<{matches: boolean; outcome: Outcome}>(`
-    SELECT order_id::text=$2 AND account=$3 AND reference=$4 AND amount_cop=$5 AS matches, outcome
+  const prior = (await tx.query<{matches: boolean; outcome: Outcome; review_reason: string | null}>(`
+    SELECT order_id::text=$2 AND account=$3 AND reference=$4 AND amount_cop=$5 AS matches, outcome, review_reason
     FROM website_payment_results WHERE provider_payment_id=$1
   `, [providerPaymentId, bookingId, account, reference, amountCop])).rows[0];
   if (prior) {
     if (!prior.matches) refuse('payment_conflict');
-    return { bookingId, outcome: prior.outcome };
+    return decision(bookingId, prior.outcome, prior.review_reason);
   }
   if (!claimed.rowCount) refuse('payment_conflict');
 
-  const booking = (await tx.query<{reference: string; order_status: string; already_received: boolean}>(`
-    SELECT p.reference, o.status AS order_status,
-           EXISTS (SELECT 1 FROM payments WHERE order_id=o.id AND status IN ('confirmed','amount_mismatch'))
-           OR EXISTS (SELECT 1 FROM website_payment_results WHERE order_id=o.id) AS already_received
-    FROM website_bookings b JOIN orders o ON o.id=b.order_id
-    JOIN payments p ON p.order_id=o.id AND p.provider='bold' AND p.reference=o.payment_reference
-    WHERE b.order_id=$1 FOR UPDATE OF o,p
-  `, [bookingId])).rows[0];
-  if (!booking) refuse('not_found', 404);
-  if (booking.reference !== reference) refuse('payment_conflict');
-
   let reason: string | null = null;
   if (booking.already_received || ['confirmed','fulfilled','payment_review'].includes(booking.order_status)) {
-    // Keep the credited payment and the booking intact. Staff can reconcile the
-    // extra movement from its own result and the existing pending-refunds queue.
+    // The extra receipt has its own refund record. Marking the original
+    // order as refund-pending would block a valid cancellation or pickup.
     reason = 'additional_payment';
-    await tx.query("UPDATE orders SET refund_status='pending', updated_at=$2 WHERE id=$1", [bookingId, at]);
   } else {
-    const result = await service.confirmWebsite(tx, { orderId: bookingId, account, providerPaymentId, eventId, reference, amountCop }, now);
+    const result = await service.confirmWebsite(tx, { orderId: bookingId, account, providerPaymentId, eventId, reference, amountCop, reviewRequired:input.reviewRequired }, now);
     if (!result.confirmed) {
       reason = result.cancelled ? 'cancelled' : result.late ? 'expired' : result.mismatch ? 'amount_mismatch' : 'payment_review';
     }
@@ -86,5 +99,5 @@ export async function recordWebsitePayment(tx: DbClient, service: PaymentService
       (provider_payment_id, order_id, account, reference, amount_cop, outcome, review_reason, recorded_at)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
   `, [providerPaymentId, bookingId, account, reference, amountCop, outcome, reason, at]);
-  return { bookingId, outcome };
+  return decision(bookingId, outcome, reason);
 }

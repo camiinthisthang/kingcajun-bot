@@ -23,7 +23,7 @@ const destination = z.object({
   }).strict()
 }).strict();
 const cartLine = z.object({
-  menuItemId: label(120), quantity: z.number().int().min(1).max(100),
+  menuItemId: label(120), quantity: z.number().int().positive().max(2147483647),
   customization: z.object({ sauce: z.literal('Salsa de la casa').optional(), spice: z.enum(['Suave','Medio']).optional() }).strict().optional()
 }).strict();
 const order = {
@@ -36,20 +36,25 @@ const pickup = z.object({ ...order, kind: z.literal('pickup') }).strict();
 export const checkout = z.discriminatedUnion('kind', [delivery, pickup]);
 export const booking = z.object({ ...customer, bookingId: z.string().uuid() }).strict();
 const owned = booking.extend({ revision: digest });
-const replacement = owned.extend({ startsAt: selection.startsAt });
+const replacement = owned.extend({ startsAt: selection.startsAt, destination: destination.optional() });
 export const availability = z.union([checkout, replacement]);
 const commit = {
   operationId: identifier,
   offer: z.object({ revision: digest, expiresAt: z.string().datetime() }).strict()
 };
-export const reservation = z.discriminatedUnion('kind', [delivery.extend(commit), pickup.extend(commit)]);
+const hold = { ...commit, holdUntil: z.string().datetime({ offset:true }).optional() };
+export const reservation = z.discriminatedUnion('kind', [delivery.extend(hold), pickup.extend(hold)]);
 export const reschedule = replacement.extend(commit);
 export const cancellation = owned.extend({ operationId: identifier });
 export const operation = z.object(change).strict();
+export const checkoutScope = { account: label(120), project: digest };
+export const providerReference = z.string().regex(/^[a-zA-Z0-9_-]{1,60}$/);
 export const payment = z.object({
-  bookingId: z.string().uuid(), account: label(120), reference: label(80),
+  ...checkoutScope, providerReference,
+  bookingId: z.string().uuid(), reference: label(80),
   eventId: label(200), providerPaymentId: label(200), status: z.literal('confirmed'),
-  currency: z.literal('COP'), amountCop: z.number().int().positive().max(2147483647)
+  currency: z.literal('COP'), amountCop: z.number().int().positive().max(2147483647),
+  reviewRequired: z.boolean().optional()
 }).strict();
 
 export type Destination = z.infer<typeof destination>;

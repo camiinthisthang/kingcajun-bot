@@ -1,3 +1,4 @@
+import {recordWebsiteReceiptStatus} from './services/website-receipts.js';
 import { registerWebsiteRoutes } from './website-routes.js';
 import {responseImages} from './services/restaurant-information.js';
 import {applyStaffConfirmation,isStaffOrderConfirmation,isStaffResumeCommand} from '../admin-dashboard/src/staff-confirmations.mjs';
@@ -133,6 +134,9 @@ export function createApp(cfg: Config, runtime: Runtime, liveTest?: Runtime) {
         if(change?.field!=='messages'||!Array.isArray(change?.value?.statuses))continue;
         if(cfg.WHATSAPP_PHONE_NUMBER_ID&&change.value?.metadata?.phone_number_id!==cfg.WHATSAPP_PHONE_NUMBER_ID)continue;
         for(const status of change.value.statuses){
+          if(cfg.WHATSAPP_PROVIDER!=='demo' && cfg.WHATSAPP_PHONE_NUMBER_ID){
+            await recordWebsiteReceiptStatus(runtime.db,status);
+          }
           await recordOpeningDeliveryStatus(runtime.db,status);
           if(['delivered','read'].includes(status?.status)&&typeof status.id==='string'&&/^\d+$/.test(String(status.timestamp))){
             const at=new Date(Number(status.timestamp)*1000);

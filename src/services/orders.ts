@@ -27,6 +27,8 @@ export type MenuRow = {
 };
 
 export type CreateOrderInput = {
+  /** A website checkout may have begun before its reservation reaches the scheduler. */
+  holdUntil?: string;
   scheduled?: {kind:'delivery'|'pickup';startsAt:string;address:string;area?:string;point?:{lat:number;lng:number};pinConfirmed?:boolean};
   phone: string;
   displayName?: string;
@@ -64,8 +66,11 @@ export async function expireHolds(db: DbClient, now: string) {
     WHERE status='awaiting_payment' AND payment_expires_at <= $1`, [now]);
 }
 
-export async function loadCartItems(tx: DbClient, cart: CartLine[], scheduled: boolean) {
-  if (!cart.length || cart.some(line => !Number.isFinite(line.quantity) || line.quantity <= 0 || line.quantity > 100)) throw new Error('Cantidad inválida');
+export async function loadCartItems(tx: DbClient, cart: CartLine[], scheduled: boolean, channel: 'whatsapp' | 'website' = 'whatsapp') {
+  // The chat parser has its own order-size limit. Website lines are whole
+  // units and subject to stock and the validated COP total.
+  if (!cart.length || cart.some(({quantity}) => !(quantity > 0) ||
+      (channel === 'website' ? !Number.isSafeInteger(quantity) : quantity > 100))) throw new Error('Cantidad inválida');
   const ids = [...new Set(cart.map((line) => line.menuItemId))];
   const itemsResult = await tx.query<MenuRow>(`
     SELECT id::text, sku, name, description, category, price_cop, metadata_json::text,menu_version,slug
@@ -299,7 +304,7 @@ export class OrderService {
     `, [randomUUID(), input.phone, input.displayName ?? null, iso]);
     const customer = (await tx.query<{ id: string }>('SELECT id::text FROM customers WHERE phone_e164 = $1', [input.phone])).rows[0]!;
 
-    const items = await loadCartItems(tx, input.cart, !!scheduled);
+    const items = await loadCartItems(tx, input.cart, !!scheduled, channel);
     for(const line of input.cart) {
       const item=items.find(i=>i.id===line.menuItemId||i.slug===line.menuItemId)!;
       const p=JSON.parse(item.metadata_json).kitchen?.product;
@@ -345,7 +350,9 @@ export class OrderService {
     const publicId = `KC-${token.slice(0, 6)}`;
     const reference = `KC${token}`;
     // Scheduled bookings hold for 15 minutes regardless of payment provider.
-    const expiresAt = scheduled?now.plus({minutes:policy.holdMinutes}):cod && !deposit && !fullPayment ? DateTime.fromISO(window.ends_at) : paymentProvider === 'manual_transfer' ? (window.pos_enabled?DateTime.min(now.plus({minutes:15}),DateTime.fromISO(window.order_cutoff_at)):DateTime.fromISO(window.starts_at).toUTC().minus({hours:12})) : DateTime.min(now.plus({ minutes: 30 }), DateTime.fromISO(window.order_cutoff_at));
+    const deadline = now.plus({minutes:policy.holdMinutes});
+    const hold = website && input.holdUntil ? DateTime.min(deadline, DateTime.fromISO(input.holdUntil)) : deadline;
+    const expiresAt = scheduled?hold:cod && !deposit && !fullPayment ? DateTime.fromISO(window.ends_at) : paymentProvider === 'manual_transfer' ? (window.pos_enabled?DateTime.min(now.plus({minutes:15}),DateTime.fromISO(window.order_cutoff_at)):DateTime.fromISO(window.starts_at).toUTC().minus({hours:12})) : DateTime.min(now.plus({ minutes: 30 }), DateTime.fromISO(window.order_cutoff_at));
     if(fullPayment&&expiresAt<=now)throw new Error('El plazo para verificar el pago completo ya cerró');
     // Shared windows use the legacy delivery type. The capacity trigger needs
     // the actual method on INSERT so pickup never occupies a delivery slot.

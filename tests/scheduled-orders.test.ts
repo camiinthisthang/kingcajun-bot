@@ -11,6 +11,7 @@ import {compileScheduling,schedulingDecision,availableScheduledTimes,serviceTime
 import {parseMetaMessages} from '../src/providers/whatsapp.js';
 import {getRun,listRuns} from '../admin-dashboard/src/kitchen-store.mjs';
 import {recordStaffPayment} from '../admin-dashboard/src/staff-payments.mjs';
+import {confirmReminder} from '../admin-dashboard/src/reminder-confirmations.mjs';
 const now=new Date('2026-11-24T10:00:00-05:00');
 // Keep the opening-week fixtures and database clock aligned on any test date.
 beforeEach(()=>{
@@ -249,3 +250,27 @@ it('shows three welcome options, sends both menu images and resumes ordering aft
   expect(await send('Hacer pedido','kc:place_order')).toMatchObject({mode:'staff_paused',replied:false});
  }finally{await rt.db.close();}
 },30000);
+
+it('keeps a confirmed reminder correction on the same scheduled stop and within all group distances', async () => {
+ const rt=await fixture();
+ try {
+  const original=destination();
+  const first=await checkout(rt,original);
+  await checkout(rt,destination());
+  const changed={address:'Carrera 77 #40-22, Laureles, Medellín',point:{lat:6.246,lng:-75.594},
+   coverage:{status:'inside',label:original.area,policyVersion:'test'}};
+  const check={status:'pending',exactPoint:true,sourceAddress:original.address,sourceRevision:null,proposal:changed};
+  const phone='+573001234567';
+  await rt.db.query("UPDATE orders SET status='confirmed' WHERE id=$1",[first.orderId]);
+  await rt.db.query(`INSERT INTO message_outbox(id,customer_id,order_id,kind,body,due_at,status,created_at,location_check_json)
+    SELECT $1,customer_id,id,'reminder_24h','Ubicación',$2,'sent',$2,$3::jsonb FROM orders WHERE id=$4`,
+    [randomUUID(),now.toISOString(),JSON.stringify(check),first.orderId]);
+  const reply={phone,text:'CONFIRMO '+first.publicId+' 24H'};
+  expect(await confirmReminder(rt.db,reply,now)).toContain('Ubicación confirmada');
+  const dashboard=await readScheduledGroups(rt.db,'2026-11-28');
+  const row=dashboard.groups[0].orders.find((o:{public_id:string})=>o.public_id===first.publicId);
+  expect(row).toMatchObject({...changed.point,delivery_address:changed.address,pinConfirmed:true});
+  const saved=dashboard.groups[0].points.find((o:{order_id:string})=>o.order_id===first.orderId);
+  expect(saved).toMatchObject({...changed.point,address:changed.address});
+ } finally { await rt.db.close(); }
+});

@@ -1,8 +1,10 @@
+import {reviewSchema} from './scheduled-reviews.mjs';
 import {KitchenError} from './kitchen-domain.mjs';
 import {currentWeek,validDate,bogotaDate} from '../public/reporting-period.js';
 export const financeCategories={ingredients:'Ingredientes',packaging:'Empaques',delivery:'Domiciliarios',labor:'Personal',rent:'Arriendo',utilities:'Servicios',equipment:'Equipos',refund:'Devoluciones',other_expense:'Otros gastos',capital:'Aporte de capital',other_income:'Otros ingresos'};
 const incomeCategories=new Set(['capital','other_income']);
-export async function migrateFinances(db){await db.exec(`CREATE TABLE IF NOT EXISTS finance_entries (
+export async function migrateFinances(db){await db.exec(`${reviewSchema}
+ CREATE TABLE IF NOT EXISTS finance_entries (
  id UUID PRIMARY KEY, direction TEXT NOT NULL CHECK(direction IN ('in','out')), category TEXT NOT NULL,
  amount_cop INTEGER NOT NULL CHECK(amount_cop>0), occurred_on DATE NOT NULL, description TEXT NOT NULL,
  reference TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -41,6 +43,24 @@ export async function financeSnapshot(db,query={},now=new Date()){
  COALESCE(c.display_name,'Cliente WhatsApp') AS description,o.public_id AS reference,false AS voided,
  p.confirmed_at IS NULL AS date_estimated,o.status AS order_status
  FROM payments p JOIN orders o ON o.id=p.order_id JOIN customers c ON c.id=o.customer_id WHERE p.status='confirmed'
+   AND NOT EXISTS (SELECT 1 FROM website_payment_results m WHERE m.order_id=p.order_id
+     AND m.outcome='review' AND m.provider_payment_id=p.provider_payment_id)
+ UNION ALL
+ SELECT 'review:'||m.provider_payment_id,'review','in','review',m.amount_cop,
+  (m.recorded_at AT TIME ZONE 'America/Bogota')::date::text,
+  'Pago web · '||m.provider_payment_id,o.public_id,false,false,o.status
+ FROM website_payment_results m JOIN orders o ON o.id=m.order_id WHERE m.outcome='review'
+ UNION ALL
+ SELECT 'refund:'||(r.proof->>'reference'),'receipt','out','refund',(r.proof->>'amountCop')::integer,
+   ((r.proof->>'at')::timestamptz AT TIME ZONE 'America/Bogota')::date::text,
+   r.description||' · '||(r.proof->>'reference'),o.public_id,false,false,o.status
+ FROM (
+   SELECT order_id,refund_json AS proof,'Devolución del pedido' AS description
+   FROM scheduled_cancellations WHERE refund_json IS NOT NULL
+   UNION ALL
+   SELECT order_id,refund_json,'Devolución del pago '||provider_payment_id
+   FROM website_payment_results WHERE refund_json IS NOT NULL
+ ) r JOIN orders o ON o.id=r.order_id
  UNION ALL SELECT 'marketing:'||id::text,'marketing','out','marketing',amount_cop,(spent_at AT TIME ZONE 'America/Bogota')::date::text,campaign_name,COALESCE(notes,''),false,false,NULL FROM marketing_spend
  UNION ALL SELECT id::text,'manual',direction,category,amount_cop,occurred_on::text,description,reference,voided,false,NULL FROM finance_entries
  ) entries WHERE ($1::date IS NULL OR date::date>=$1::date) AND ($2::date IS NULL OR date::date<=$2::date) ORDER BY date DESC,id`,[period.from,period.to])).rows;
@@ -51,6 +71,19 @@ export async function financeSnapshot(db,query={},now=new Date()){
   const day=days.get(row.date)||{date:row.date,inCop:0,outCop:0};day[row.direction==='in'?'inCop':'outCop']+=amount;days.set(row.date,day);
  }
  totals.netCop=totals.inCop-totals.outCop;
- const refunds=(await db.query("SELECT o.public_id,COALESCE((SELECT sum(amount_cop) FROM payments WHERE order_id=o.id AND status='confirmed'),0)::int AS received_cop FROM orders o WHERE o.refund_status='pending' ORDER BY o.created_at DESC")).rows;
- return {period,totals,categories:[...categories].map(([key,amountCop])=>({key,label:financeCategories[key]||({orders:'Cobros de pedidos',marketing:'Marketing'})[key],amountCop})),daily:[...days.values()].sort((a,b)=>a.date.localeCompare(b.date)),records,refunds};
+ const refunds=(await db.query(`SELECT o.public_id,
+     (w.starts_at AT TIME ZONE 'America/Bogota')::date::text AS service_date,
+     r.received_cop,r.provider_payment_id,r.review_reason
+   FROM (
+     SELECT m.order_id,m.amount_cop AS received_cop,m.provider_payment_id,m.review_reason
+     FROM website_payment_results m WHERE m.outcome='review' AND m.refund_json IS NULL
+     UNION ALL
+     SELECT o.id,COALESCE((SELECT sum(amount_cop) FROM payments WHERE order_id=o.id AND status='confirmed'),0)::int,NULL,NULL
+     FROM orders o WHERE o.refund_status='pending'
+       AND (NOT EXISTS(SELECT 1 FROM website_payment_results m WHERE m.order_id=o.id AND m.outcome='review')
+         OR EXISTS(SELECT 1 FROM scheduled_cancellations c WHERE c.order_id=o.id
+           AND c.disposition='refund_pending' AND c.refund_json IS NULL))
+   ) r JOIN orders o ON o.id=r.order_id JOIN delivery_windows w ON w.id=o.delivery_window_id
+   ORDER BY o.created_at DESC,r.provider_payment_id NULLS FIRST`)).rows;
+ return {period,totals,categories:[...categories].map(([key,amountCop])=>({key,label:financeCategories[key]||({orders:'Cobros de pedidos',review:'Pagos web sin aplicar',marketing:'Marketing'})[key],amountCop})),daily:[...days.values()].sort((a,b)=>a.date.localeCompare(b.date)),records,refunds};
 }

@@ -10,6 +10,7 @@ import { cop, deadlineLabel, windowLabel } from '../lib/format.js';
 type WebsiteConfirmation = Pick<PaymentConfirmation, 'reference' | 'amountCop' | 'eventId' | 'providerPaymentId'> & {
   orderId: string;
   account: string;
+  reviewRequired?: boolean;
 };
 
 type PaymentOrder = {
@@ -68,7 +69,7 @@ export class PaymentService {
       ...payment,
       status: 'confirmed',
       raw: { source: 'bold', account, ...payment, currency: 'COP' }
-    }, { orderId, now });
+    }, { orderId, now, reviewRequired: input.reviewRequired });
   }
 
   async queueWebsiteReplacement(tx: DbClient, bookingId: string, now: DateTime) {
@@ -80,7 +81,7 @@ export class PaymentService {
     await this.queueMessages(tx, row, now, 'replacement');
   }
 
-  private async apply(tx: DbClient, event: PaymentConfirmation, website?: { orderId: string; now: DateTime }) {
+  private async apply(tx: DbClient, event: PaymentConfirmation, website?: { orderId: string; now: DateTime; reviewRequired?: boolean }) {
     const row = (await tx.query<PaymentOrder>(`${paymentOrderSql}
       WHERE p.reference=$1 FOR UPDATE OF o,p`, [event.reference])).rows[0];
     if (!row || (website ? row.provider !== 'bold' || row.order_id !== website.orderId : row.provider === 'bold')) {
@@ -117,11 +118,11 @@ export class PaymentService {
       return { duplicate: false, late: expired || undefined, cancelled: cancelled || undefined,
         mismatch: mismatch || undefined, order: row } as const;
     }
-    if (mismatch || row.order_status !== 'awaiting_payment') {
+    if (mismatch || website?.reviewRequired || row.order_status !== 'awaiting_payment') {
       if (row.order_status === 'awaiting_payment') {
         await tx.query(`UPDATE orders SET status='payment_review', updated_at=$1 WHERE id=$2`, [at, row.order_id]);
       }
-      return { duplicate: false, mismatch: mismatch || undefined, late: !mismatch || undefined, order: row } as const;
+      return { duplicate: false, mismatch: mismatch || undefined, late: (!mismatch && !website?.reviewRequired) || undefined, order: row } as const;
     }
 
     await tx.query(`UPDATE orders SET status='confirmed', updated_at=$1 WHERE id=$2`, [at, row.order_id]);

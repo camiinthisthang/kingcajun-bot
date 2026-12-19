@@ -8,6 +8,7 @@ import * as schema from './services/website-input.js';
 import { cancel, offers, reserve } from './services/website-booking.js';
 import { lockSchedule, mutate, readOperation, receipt, refuse } from './services/website-store.js';
 import { recordWebsitePayment } from './services/website-payments.js';
+import { bindCheckout, checkoutLink, checkoutQuery, findCheckout } from './services/website-checkouts.js';
 
 export function registerWebsiteRoutes(app: Express, cfg: Config, runtime: Runtime,
                                       safeEqual: (a: string, b: string) => boolean) {
@@ -72,6 +73,10 @@ export function registerWebsiteRoutes(app: Express, cfg: Config, runtime: Runtim
     if (!result) refuse('not_found', 404);
     return result.response;
   });
+  route('checkouts/bind', checkoutLink, 'payment', (tx, input, now) =>
+    bindCheckout(tx, input, account, now));
+  route('checkouts/read', checkoutQuery, 'payment', (tx, input) =>
+    findCheckout(tx, input, account));
   route('payment-results', schema.payment, 'payment', (tx, input, now) => {
     if (input.account !== account) refuse('wrong_account', 403);
     return recordWebsitePayment(tx, runtime.paymentEvents, input, now);

@@ -1,4 +1,8 @@
-import {randomUUID} from 'node:crypto';
+import {createHmac,randomUUID} from 'node:crypto';
+import {once} from 'node:events';
+import type {AddressInfo} from 'node:net';
+import {createApp} from '../src/app.js';
+import {recordWebsiteReceiptStatus} from '../src/services/website-receipts.js';
 import {DateTime} from 'luxon';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {publishOpeningMenu} from '../admin-dashboard/src/opening-menu.mjs';
@@ -8,6 +12,7 @@ import {buildRuntime} from '../src/runtime.js';
 
 const phone='+573001234567', now=new Date('2026-11-24T10:00:00-05:00');
 const nextPoll=new Date(+now+60000);
+const localFetch=globalThis.fetch;
 const send=vi.fn<typeof fetch>();
 beforeEach(()=>{
   vi.useFakeTimers({toFake:['Date'],now});
@@ -15,9 +20,9 @@ beforeEach(()=>{
 });
 afterEach(()=>{vi.unstubAllGlobals();vi.useRealTimers();});
 
-async function fixture(template?:string){
+async function fixture(template?:string,provider:'meta'|'360dialog'='meta'){
   const cfg=configSchema.parse({NODE_ENV:'test',BOT_MODE:'ordering',SCHEDULED_ORDERING_ENABLED:true,
-    WHATSAPP_PROVIDER:'meta',WHATSAPP_TOKEN:'test',WHATSAPP_PHONE_NUMBER_ID:'test',META_APP_SECRET:'test',
+    WHATSAPP_PROVIDER:provider,D360_API_KEY:'test',D360_WEBHOOK_SECRET:randomUUID(),WHATSAPP_TOKEN:'test',WHATSAPP_PHONE_NUMBER_ID:'test',META_APP_SECRET:'test',
     WHATSAPP_PROGRESS_TEMPLATE:template});
   const rt=await buildRuntime(cfg,await createTestDb());
   await rt.db.transaction(publishOpeningMenu);
@@ -34,7 +39,7 @@ async function fixture(template?:string){
     providerPaymentId:randomUUID(),eventId:randomUUID(),account:'test'
   },DateTime.utc()));
   const receipt=async()=>(await rt.db.query("SELECT * FROM message_outbox WHERE kind='order_confirmation'")).rows[0]!;
-  return {...rt,order,receipt};
+  return {...rt,order,receipt,cfg};
 }
 
 it('sends the approved progress template for a website payment and backs off after a definite rate limit',async()=>{
@@ -80,5 +85,157 @@ it('never repeats a website notification after an ambiguous delivery',async()=>{
     await reminders.runDue(nextPoll);
     expect(send).toHaveBeenCalledTimes(1);
     expect(await receipt()).toMatchObject({status:'failed',attempts:1});
+  }finally{await db.close();}
+});
+
+const callback = (index=0):string =>
+  JSON.parse(String(send.mock.calls[index]![1]!.body)).biz_opaque_callback_data;
+const statusEvent=(attempt?:string,status='delivered',id='receipt-id')=>({
+  id,recipient_id:phone.slice(1),status,timestamp:String(+now/1000),biz_opaque_callback_data:attempt
+});
+
+it.each(['meta','360dialog'] as const)('recovers a lost %s send response through the authenticated webhook',async provider=>{
+  const rt=await fixture('order_progress',provider);
+  const {cfg,db,reminders,receipt}=rt;
+  const server=createApp(cfg,rt).listen(0,'127.0.0.1');
+  try{
+    await once(server,'listening');
+    const url='http://127.0.0.1:'+(server.address() as AddressInfo).port+'/webhooks/whatsapp';
+    const post=async(event:object,sender='test',authenticate=true)=>{
+      const body=JSON.stringify({entry:[{changes:[{field:'messages',
+        value:{metadata:{phone_number_id:sender},statuses:[event]}}]}]});
+      const headers:Record<string,string>={'content-type':'application/json'};
+      if(authenticate){
+        if(provider==='meta')headers['x-hub-signature-256']='sha256='+createHmac('sha256',cfg.META_APP_SECRET).update(body).digest('hex');
+        else headers['x-webhook-secret']=cfg.D360_WEBHOOK_SECRET;
+      }
+      const response=await localFetch(url,{method:'POST',body,headers});
+      expect(response.status).toBe(authenticate?200:401);
+    };
+    send.mockRejectedValueOnce(Error('connection interrupted'));
+    await reminders.runDue(now);
+    const token=callback();
+    expect(token).toBe((await receipt()).website_attempt);
+    expect(token).not.toContain(phone.slice(1));
+    const event=statusEvent(token);
+    await post(event,'test',false);
+    await post(event,'another-sender');
+    await post({...event,recipient_id:'573000000002'});
+    await post(statusEvent(randomUUID()));
+    await post(statusEvent());
+    expect(await receipt()).toMatchObject({status:'failed',provider_message_id:null});
+    await post({...event,status:'sent'});
+    expect(await receipt()).toMatchObject({status:'sent',provider_message_id:'receipt-id',last_error:null});
+    await post(event);
+    await post({...event,status:'failed',errors:[{code:130429}]});
+    await post(event);
+    await reminders.runDue(nextPoll);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await receipt()).toMatchObject({status:'sent',delivery_confirmed_at:now.toISOString(),last_error:null});
+  }finally{
+    server.close();
+    await db.close();
+  }
+});
+
+it('reclaims a stale unsent lease but waits for status after the dispatch boundary',async()=>{
+  const {db,reminders,order,receipt}=await fixture('order_progress');
+  try{
+    const attempt=randomUUID();
+    await db.query(`UPDATE message_outbox SET status='sending',website_attempt=$1,website_claimed_at=$2
+      WHERE order_id=$3 AND kind='order_confirmation'`,[attempt,now.toISOString(),order.orderId]);
+    await reminders.runDue(now);
+    expect(send).not.toHaveBeenCalled();
+    await reminders.runDue(nextPoll);
+    expect(send).toHaveBeenCalledTimes(1);
+    const token=callback();
+    expect(token).not.toEqual(attempt);
+    // Crash between the provider returning an ID and committing that ID.
+    await db.query(`UPDATE message_outbox SET status='sending',provider_message_id=NULL,sent_at=NULL
+      WHERE website_attempt=$1`,[token]);
+    await reminders.runDue(new Date(+nextPoll+60000));
+    expect(await receipt()).toMatchObject({status:'failed',attempts:1});
+    await recordWebsiteReceiptStatus(db,statusEvent(attempt));
+    expect(await receipt()).toHaveProperty('status','failed');
+    await recordWebsiteReceiptStatus(db,statusEvent(token));
+    expect(await receipt()).toMatchObject({status:'sent',attempts:1,provider_message_id:'receipt-id'});
+    expect(send).toHaveBeenCalledTimes(1);
+  }finally{await db.close();}
+});
+
+it('honors a verified transient failure before the send returns, then ignores stale and duplicate events',async()=>{
+  const {db,reminders,receipt}=await fixture('order_progress');
+  try{
+    send.mockImplementationOnce(async()=>{
+      await recordWebsiteReceiptStatus(db,{...statusEvent(callback(),'failed','first'),errors:[{code:130429}]});
+      return Response.json({messages:[{id:'first'}]});
+    });
+    await reminders.runDue(now);
+    const original=callback();
+    const failed={...statusEvent(original,'failed','first'),errors:[{code:130429}]};
+    expect(await receipt()).toMatchObject({status:'pending',attempts:1,due_at:nextPoll.toISOString()});
+    await recordWebsiteReceiptStatus(db,failed,nextPoll);
+    await reminders.runDue(now);
+    expect(send).toHaveBeenCalledTimes(1);
+    await reminders.runDue(nextPoll);
+    expect(callback(1)).not.toEqual(original);
+    await recordWebsiteReceiptStatus(db,failed);
+    await recordWebsiteReceiptStatus(db,{...failed,id:'receipt-id'});
+    await recordWebsiteReceiptStatus(db,statusEvent(undefined,'read'));
+    expect(await receipt()).toMatchObject({status:'sent',attempts:2,provider_message_id:'receipt-id',delivery_confirmed_at:now.toISOString()});
+    expect(send).toHaveBeenCalledTimes(2);
+  }finally{await db.close();}
+});
+
+it('cancels a pending retry when late delivery evidence arrives, without reviving a cancelled receipt',async()=>{
+  const {db,reminders,receipt}=await fixture('order_progress');
+  try{
+    await reminders.runDue(now);
+    const failed={...statusEvent(callback(),'failed'),errors:[{is_transient:true}]};
+    await recordWebsiteReceiptStatus(db,failed);
+    expect(await receipt()).toHaveProperty('status','pending');
+    await recordWebsiteReceiptStatus(db,statusEvent(callback()));
+    await reminders.runDue(nextPoll);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await receipt()).toHaveProperty('status','sent');
+    await db.query("UPDATE message_outbox SET status='cancelled',delivery_confirmed_at=NULL WHERE website_attempt=$1",[callback()]);
+    await recordWebsiteReceiptStatus(db,failed);
+    await recordWebsiteReceiptStatus(db,statusEvent(callback()));
+    expect(await receipt()).toHaveProperty('status','cancelled');
+  }finally{await db.close();}
+});
+
+it('uses the provider holdoff and retries only the result write during a database interruption',async()=>{
+  const {db,reminders,receipt}=await fixture('order_progress');
+  try{
+    send.mockResolvedValueOnce(new Response(null,{status:429,headers:{'retry-after':'180'}}));
+    await reminders.runDue(now);
+    await reminders.runDue(nextPoll);
+    expect(send).toHaveBeenCalledTimes(1);
+    const query=db.query.bind(db);
+    let fail=true;
+    vi.spyOn(db,'query').mockImplementation(async(sql,params)=>{
+      if(fail&&sql.includes("status='sent',provider_message_id=$2,sent_at=$3,last_error=NULL")){
+        fail=false;
+        throw Error('temporary outage');
+      }
+      return query(sql,params);
+    });
+    await reminders.runDue(new Date(+now+180000));
+    expect(fail).toBe(false);
+    expect(await receipt()).toMatchObject({status:'sent',attempts:2});
+    expect(send).toHaveBeenCalledTimes(2);
+  }finally{await db.close();}
+});
+
+it('ignores an old delivery failure after a replacement changed the promised window',async()=>{
+  const {db,reminders,receipt}=await fixture('order_progress');
+  try{
+    await reminders.runDue(now);
+    await db.query("UPDATE message_outbox SET website_window_id=gen_random_uuid() WHERE website_attempt=$1",[callback()]);
+    await recordWebsiteReceiptStatus(db,{...statusEvent(callback(),'failed'),errors:[{code:130429}]});
+    await reminders.runDue(nextPoll);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await receipt()).toHaveProperty('status','sent');
   }finally{await db.close();}
 });

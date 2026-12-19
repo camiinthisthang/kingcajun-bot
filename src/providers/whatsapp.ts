@@ -9,7 +9,7 @@ import {reminderButtonTemplateText,reminderButtonTemplateName} from '../services
 export type ReminderOptions={buttons:Array<{id:string;title:string}>;sessionOpen:boolean};
 
 export interface WhatsAppProvider {
-  sendProgress?(phone:string,body:string,parameters:string[],sessionOpen:boolean):Promise<{messageId:string}>;
+  sendProgress?(phone:string,body:string,parameters:string[],sessionOpen:boolean,callback?:string):Promise<{messageId:string}>;
   sendButtons(phone: string, body: string, buttons: Array<{ id: string; title: string }>): Promise<{ messageId: string }>;
   sendText(phone: string, body: string): Promise<{ messageId: string }>;
   sendImage(phone: string, imageUrl: string, caption: string): Promise<{ messageId: string }>;
@@ -112,15 +112,20 @@ abstract class CloudWhatsAppProvider implements WhatsAppProvider {
       }
     });
   }
-  async sendProgress(phone:string,body:string,parameters:string[],sessionOpen:boolean) {
+  async sendProgress(phone:string,body:string,parameters:string[],sessionOpen:boolean,callback?:string) {
     requireBotAccess(this.cfg,phone);
     if(!sessionOpen&&!this.cfg.WHATSAPP_PROGRESS_TEMPLATE)throw Object.assign(new Error('Falta configurar la plantilla de seguimiento aprobada por WhatsApp.'),{code:'template_missing'});
     const content=sessionOpen?{type:'text',text:{body}}:{type:'template',template:{name:this.cfg.WHATSAPP_PROGRESS_TEMPLATE,language:{code:'es_CO'},components:[{type:'body',parameters:parameters.map(text=>({type:'text',text}))}]}};
     const {url,headers}=this.transport();
     // One attempt. A lost response is ambiguous: the durable worker must not
     // automatically duplicate a possibly delivered customer notification.
-    const response=await fetch(url,{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({messaging_product:'whatsapp',recipient_type:'individual',...whatsappAddress(phone),...content}),signal:AbortSignal.timeout(15000)});
-    if(!response.ok)throw Object.assign(new Error(`WhatsApp rechazó el seguimiento: HTTP ${response.status}`),{retrySafe:response.status===429});
+    const response=await fetch(url,{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({messaging_product:'whatsapp',recipient_type:'individual',...whatsappAddress(phone),...content,
+      ...(callback?{biz_opaque_callback_data:callback}:{})}),redirect:'error',signal:AbortSignal.timeout(15000)});
+    if(!response.ok){
+      const seconds=Number(response.headers.get('retry-after'));
+      const retryAfterMs=Number.isFinite(seconds)&&seconds>0?Math.min(86400,seconds)*1000:0;
+      throw Object.assign(new Error(`WhatsApp rechazó el seguimiento: HTTP ${response.status}`),{retrySafe:response.status===429,retryAfterMs});
+    }
     const result=await response.json() as {messages?:Array<{id?:string}>};
     if(!result.messages?.[0]?.id)throw new Error('WhatsApp no devolvió confirmación del envío.');
     return {messageId:result.messages[0].id};
