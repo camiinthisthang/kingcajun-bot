@@ -1,31 +1,41 @@
 import {parseRequestedTime} from '../src/services/scheduled-conversation.js';
-import {it,expect,vi} from 'vitest';
+import {it,expect,vi,beforeEach,afterEach} from 'vitest';
 import {randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
-import {DateTime} from 'luxon';
 import {createTestDb} from '../src/db/index.js';
 import {configSchema} from '../src/config.js';
 import {buildRuntime as localRuntime} from '../src/runtime.js';
 const buildRuntime=localRuntime;
 import {publishOpeningMenu} from '../admin-dashboard/src/opening-menu.mjs';
-import {compileScheduling,schedulingDecision,availableScheduledTimes,serviceTime,transitionScheduledGroup,readScheduledGroups} from '../admin-dashboard/src/scheduled-orders.mjs';
+import {compileScheduling,schedulingDecision,availableScheduledTimes,serviceTime,transitionScheduledGroup,readScheduledGroups,prepareScheduledCheckout,replaceScheduledCheckout} from '../admin-dashboard/src/scheduled-orders.mjs';
 import {parseMetaMessages} from '../src/providers/whatsapp.js';
 import {getRun,listRuns} from '../admin-dashboard/src/kitchen-store.mjs';
 import {recordStaffPayment} from '../admin-dashboard/src/staff-payments.mjs';
-const now=DateTime.fromISO('2026-11-24T10:00:00-05:00');
+const now=new Date('2026-11-24T10:00:00-05:00');
+// Keep the opening-week fixtures and database clock aligned on any test date.
+beforeEach(()=>{
+ vi.useFakeTimers({toFake:['Date'],now});
+ vi.stubGlobal('fetch',vi.fn(async()=>{throw new Error('Unexpected network call');}));
+});
+afterEach(()=>{vi.unstubAllGlobals();vi.useRealTimers();});
+
 const fields={channel:'delivery',noticeMinutes:60,serviceOpen:true,pinConfirmed:true,nightlyCount:12,groupCount:3,driverFree:true};
 it('runs the authored Onto capacity, lead-time and pin rules, including a changed rule',()=>{
  expect(schedulingDecision(fields).result.committed).toBe(true);
  for(const bad of [{noticeMinutes:59},{pinConfirmed:false},{nightlyCount:13},{groupCount:4},{driverFree:false},{serviceOpen:false}])expect(schedulingDecision({...fields,...bad}).result.committed).toBe(false);
  expect(schedulingDecision({...fields,channel:'pickup',pinConfirmed:false,nightlyCount:13,groupCount:4,driverFree:false}).result.committed).toBe(true);
+ expect(schedulingDecision({...fields,channel:'pickup',noticeMinutes:59}).result.committed).toBe(false);
  const changed=compileScheduling(readFileSync('onto/king-cajun/delivery.onto','utf8').replace('nightlyCount is at most 12','nightlyCount is at most 11'));
  expect(schedulingDecision(fields,changed).result.committed).toBe(false);
- expect(serviceTime('delivery','2026-11-26T18:30:00-05:00',now)).toBe(false);
- expect(serviceTime('pickup','2026-11-26T17:30:00-05:00',now)).toBe(true);
- expect(serviceTime('pickup','2026-11-26T17:29:00-05:00',now)).toBe(false);
- expect(serviceTime('delivery','2026-11-28T21:40:00-05:00',now)).toBe(true);
- expect(serviceTime('delivery','2026-11-28T21:41:00-05:00',now)).toBe(false);
- expect(serviceTime('delivery','2026-12-05T18:30:00-05:00',now)).toBe(false);
+ expect(serviceTime('delivery','2026-11-26T18:30:00-05:00')).toBe(false);
+ expect(serviceTime('pickup','2026-11-26T17:30:00-05:00')).toBe(true);
+ expect(serviceTime('pickup','2026-11-26T17:29:00-05:00')).toBe(false);
+ expect(serviceTime('delivery','2026-11-28T21:40:00-05:00')).toBe(true);
+ expect(serviceTime('delivery','2026-11-28T21:41:00-05:00')).toBe(false);
+ vi.setSystemTime(new Date('2026-11-30T04:59:59Z'));
+ expect(serviceTime('delivery','2026-12-05T18:30:00-05:00')).toBe(false);
+ vi.setSystemTime(new Date('2026-11-30T05:00:00Z'));
+ expect(serviceTime('delivery','2026-12-05T18:30:00-05:00')).toBe(true);
 });
 async function fixture(){const cfg=configSchema.parse({NODE_ENV:'test',OPENAI_API_KEY:'test-only',BOT_MODE:'ordering',BOT_AUDIENCE:'all',SCHEDULED_ORDERING_ENABLED:true,NEW_ORDERS_PAUSED:true,NEW_ORDERS_PAUSE_REASON:'grand_opening',NEW_ORDERS_FULL_PAYMENT:true,WHATSAPP_PROVIDER:'demo',PAYMENT_PROVIDER:'cash_on_delivery',PAYMENT_QR_IMAGE_URL:'https://example.test/assets/payments-20261124/bre-b.png',MANUAL_TRANSFER_INSTRUCTIONS:'Paga con el QR. Llave Bre-B: 0000000000'});const rt=await buildRuntime(cfg,await createTestDb());await rt.db.transaction(publishOpeningMenu);await rt.orders.loadMenu();return rt;}
 const destination=(start='2026-11-28T18:30:00-05:00',area='Laureles-Estadio',point={lat:6.245,lng:-75.595})=>({kind:'delivery' as const,startsAt:start,address:'Carrera 76 #40-20, '+area+', Medellín',area,point,pinConfirmed:true});
@@ -37,7 +47,7 @@ it('atomically groups nearby orders, limits each driver interval, offers alterna
  const rt=await fixture();try{
   const first=await checkout(rt,destination()),second=await checkout(rt,destination());
   const options=await availableScheduledTimes(rt.db,{kind:'delivery',date:'2026-11-28',area:'Laureles-Estadio',point:{lat:6.245,lng:-75.595},pinConfirmed:true});
-  expect(options[0].recommended).toBe(true);expect(options[0].startsAt).toContain('23:30');expect(options.some((o:any)=>!o.recommended)).toBe(true);
+  expect(options[0]?.recommended).toBe(true);expect(options[0]?.startsAt).toContain('23:30');expect(options.some((o:any)=>!o.recommended)).toBe(true);
   const key=randomUUID();const third=await checkout(rt,destination(),key);expect((await checkout(rt,destination(),key)).orderId).toBe(third.orderId);
   await checkout(rt,destination('2026-11-28T18:30:00-05:00','El Poblado',{lat:6.21,lng:-75.57}));
   await expect(checkout(rt,destination())).rejects.toThrow('horario');
@@ -51,14 +61,25 @@ it('atomically groups nearby orders, limits each driver interval, offers alterna
   expect(first.total).toBe(102000);
  }finally{await rt.db.close();}
 },30000);
-it('caps the entire night at 12 under simultaneous checkouts and refuses late payment resurrection',async()=>{
+it('shares the nightly cap with legacy orders under simultaneous checkouts and excludes pickup',async()=>{
  const rt=await fixture();try{
   const requests=[];
   for(const time of ['18:00','19:15'])for(const area of ['Laureles-Estadio','El Poblado'])for(let i=0;i<3;i++)requests.push(destination(`2026-11-28T${time}:00-05:00`,area,area==='El Poblado'?{lat:6.21,lng:-75.57}:{lat:6.245,lng:-75.595}));
-  for(const req of requests.slice(0,11))await checkout(rt,req);
+  const first=await checkout(rt,requests[0]);
+  await rt.db.query("UPDATE orders SET status='payment_review' WHERE id=$1",[first.orderId]);
+  // A previously fulfilled staff order has a window but no scheduled booking.
+  const legacy=()=>rt.db.query(`INSERT INTO orders(id,public_id,customer_id,delivery_window_id,fulfillment_type,
+    delivery_address,status,subtotal_cop,total_cop,payment_reference,payment_expires_at,created_at,updated_at)
+    SELECT gen_random_uuid(),$2,customer_id,delivery_window_id,'delivery',delivery_address,'fulfilled',
+      subtotal_cop,total_cop,$3,now(),now(),now() FROM orders WHERE id=$1`,[first.orderId,randomUUID(),randomUUID()]);
+  await legacy();
+  for(const req of requests.slice(1,10))await checkout(rt,req);
   const results=await Promise.allSettled([checkout(rt,requests[11]),checkout(rt,requests[11])]);expect(results.filter(x=>x.status==='fulfilled')).toHaveLength(1);
   await expect(checkout(rt,destination('2026-11-28T20:30:00-05:00'))).rejects.toThrow('horario');
-  expect((await readScheduledGroups(rt.db,'2026-11-28')).nightly).toBe(12);
+  await expect(legacy()).rejects.toThrow('12 domicilios');
+  await checkout(rt,{kind:'pickup',startsAt:'2026-11-28T20:30:00-05:00',address:'King Cajun'});
+  const full=await readScheduledGroups(rt.db,'2026-11-28');
+  expect(full.nightly).toBe(12);expect(full.pickups).toHaveLength(1);
  }finally{await rt.db.close();}
 },30000);
 it('walks a real WhatsApp delivery through pin confirmation, review, persisted order and payment instructions',async()=>{
@@ -78,7 +99,7 @@ it('walks a real WhatsApp delivery through pin confirmation, review, persisted o
  }finally{await rt.db.close();}
 },30000);
 it('preserves native WhatsApp location coordinates',()=>{
- const msgs=parseMetaMessages({entry:[{changes:[{field:'messages',value:{messages:[{id:'loc1',from:'573001234568',type:'location',location:{latitude:6.21,longitude:-75.57}}]}}]}]});expect(msgs[0].location).toMatchObject({lat:6.21,lng:-75.57});
+ const msgs=parseMetaMessages({entry:[{changes:[{field:'messages',value:{messages:[{id:'loc1',from:'573001234568',type:'location',location:{latitude:6.21,longitude:-75.57}}]}}]}]});expect(msgs[0]?.location).toMatchObject({lat:6.21,lng:-75.57});
 });
 it('supports pickup without a map or driver, and a human request exits the draft',async()=>{
  const rt=await fixture();try{
@@ -92,6 +113,7 @@ it('supports pickup without a map or driver, and a human request exits the draft
 it('requires paid, ready orders and a returned driver before the next departure',async()=>{
  const rt=await fixture();try{
   const a=await checkout(rt,destination()),b=await checkout(rt,destination('2026-11-28T19:45:00-05:00'));
+  const stale=await checkout(rt,destination());
   const rows=(await rt.db.query<any>('SELECT * FROM scheduled_groups ORDER BY starts_at')).rows;
   await rt.db.query("UPDATE scheduled_groups SET starts_at=now()-interval '1 minute'");
   const actor={id:'admin:test',roles:['Dispatcher']};
@@ -99,7 +121,10 @@ it('requires paid, ready orders and a returned driver before the next departure'
   await expect(transitionScheduledGroup(rt.db,rows[0].id,'dispatch',actor,true)).rejects.toThrow('pago');
   await rt.db.query("UPDATE orders SET status='confirmed' WHERE id=ANY($1::uuid[])",[[a.orderId,b.orderId]]);await rt.db.query("UPDATE payments SET status='confirmed' WHERE order_id=ANY($1::uuid[])",[[a.orderId,b.orderId]]);
   await expect(transitionScheduledGroup(rt.db,rows[0].id,'dispatch',actor,false)).rejects.toThrow('preparación');
+  await expect(transitionScheduledGroup(rt.db,rows[0].id,'dispatch',actor,true)).rejects.toThrow('pago');
+  await rt.db.query("UPDATE orders SET payment_expires_at=now()-interval '1 minute' WHERE id=$1",[stale.orderId]);
   await transitionScheduledGroup(rt.db,rows[0].id,'dispatch',actor,true);
+  await expect(transitionScheduledGroup(rt.db,rows[0].id,'dispatch',actor,true)).rejects.toThrow('despachar');
   await expect(transitionScheduledGroup(rt.db,rows[1].id,'dispatch',actor,true)).rejects.toThrow('conductor');
   await transitionScheduledGroup(rt.db,rows[0].id,'return',actor);
   expect((await transitionScheduledGroup(rt.db,rows[1].id,'dispatch',actor,true)).state).toBe('out');
@@ -126,7 +151,8 @@ it('suggests one nearby group but lets the customer keep their requested time',a
   await checkout(rt,destination('2026-11-28T18:30:00-05:00','El Poblado',{lat:6.21,lng:-75.57}));
   const phone='+573001234570';const say=(text='',actionId?:string,location?:any)=>rt.conversations.handle({phone,text,actionId,location,eventId:randomUUID()});
   const context=async()=>(await rt.db.query<any>('SELECT context FROM scheduled_chats WHERE phone=$1',[phone])).rows[0].context;
-  await say('','kc:place_order');await say('','kc:order:delivery');await say('1x1');await say('Calle 10 #40-20, El Poblado, Medellín');await say('',undefined,{lat:6.21,lng:-75.57});await say('','kc:order:pin:'+(await context()).pinToken);await say('1');
+  await say('','kc:place_order');await say('','kc:order:delivery');await say('1x1');await say('Calle 10 #40-20, El Poblado, Medellín');await say('',undefined,{lat:6.21,lng:-75.57});await say('','kc:order:pin:'+(await context()).pinToken);
+  vi.setSystemTime(new Date(+now+1000));await say('1');
   const prompt=(await rt.db.query<any>("SELECT body FROM message_outbox WHERE kind='scheduled_order_flow' ORDER BY created_at DESC LIMIT 1")).rows[0].body;
   expect(prompt).toContain('¿A qué hora');expect(prompt).not.toContain('1.');expect(prompt).toContain('15–20');
   await say('7:07 pm');const c=await context();expect(c.timeOffers).toHaveLength(2);expect(c.timeOffers[0].recommended).toBe(true);expect(c.timeOffers[1].startsAt).toContain('00:07');
@@ -145,18 +171,65 @@ it('sends the two approved menu images and accepts a named cart while keeping pr
 it('retains an ambiguous selection for clarification and rejects made-up menu IDs',async()=>{const rt=await fixture();try{
  const phone='+573001234598',say=(text='',actionId?:string)=>rt.conversations.handle({phone,text,actionId,eventId:randomUUID()});await say('','kc:place_order');await say('','kc:order:pickup');
  const reply=(items:any[],clarification:string|null)=>({ok:true,json:async()=>({status:'completed',output:[{type:'function_call',name:'select_menu_items',arguments:JSON.stringify({items,clarification})}]})});const fake=vi.fn().mockResolvedValueOnce(reply([],'¿Quieres el personal de langostinos, mejillones o cangrejo de nieve?')).mockResolvedValueOnce(reply([{id:'invented-id',quantity:1}],null));vi.stubGlobal('fetch',fake);
- await say('dos personales y un agua');let c=(await rt.db.query<any>('SELECT context FROM scheduled_chats WHERE phone=$1',[phone])).rows[0].context;expect(c.step).toBe('cart');expect(c.cartMessages[0].text).toBe('dos personales y un agua');await say('de langostinos');expect(JSON.parse(fake.mock.calls[1][1].body).input[0].content).toContain('dos personales y un agua');expect((await rt.db.query('SELECT * FROM orders')).rows).toHaveLength(0);expect((await rt.db.query<any>('SELECT context FROM scheduled_chats WHERE phone=$1',[phone])).rows[0].context.step).toBe('cart');
+ await say('dos personales y un agua');let c=(await rt.db.query<any>('SELECT context FROM scheduled_chats WHERE phone=$1',[phone])).rows[0].context;expect(c.step).toBe('cart');expect(c.cartMessages[0].text).toBe('dos personales y un agua');await say('de langostinos');expect(JSON.parse(fake.mock.calls[1]![1].body).input[0].content).toContain('dos personales y un agua');expect((await rt.db.query('SELECT * FROM orders')).rows).toHaveLength(0);expect((await rt.db.query<any>('SELECT context FROM scheduled_chats WHERE phone=$1',[phone])).rows[0].context.step).toBe('cart');
 }finally{vi.unstubAllGlobals();await rt.db.close();}},30000);
 
-it('opens partially filled groups independently and blocks each driver for exactly 75 minutes',async()=>{const rt=await fixture();try{
- await checkout(rt,destination('2026-11-28T18:00:00-05:00'));await checkout(rt,destination('2026-11-28T18:30:00-05:00','El Poblado',{lat:6.21,lng:-75.57}));
- await expect(checkout(rt,destination('2026-11-28T19:14:00-05:00','Belén',{lat:6.23,lng:-75.61}))).rejects.toThrow('horario');
- await checkout(rt,destination('2026-11-28T19:15:00-05:00','Belén',{lat:6.23,lng:-75.61}));
- await expect(checkout(rt,destination('2026-11-28T19:44:00-05:00','Envigado',{lat:6.17,lng:-75.58}))).rejects.toThrow('horario');
- await checkout(rt,destination('2026-11-28T19:45:00-05:00','Envigado',{lat:6.17,lng:-75.58}));
- const g=(await readScheduledGroups(rt.db,'2026-11-28')).groups;expect(g.map((x:any)=>x.driver)).toEqual([1,2,1,2]);expect(g.every((x:any)=>x.orders.length===1&&+new Date(x.ends_at)-+new Date(x.starts_at)===75*60000)).toBe(true);
+it('reserves 60 minutes per driver and retains longer stored trips',async()=>{const rt=await fixture();try{
+ await checkout(rt,destination('2026-11-28T18:00:00-05:00'));
+ await checkout(rt,destination('2026-11-28T18:30:00-05:00','El Poblado',{lat:6.21,lng:-75.57}));
+ await rt.db.query("UPDATE scheduled_groups SET ends_at=starts_at+interval '75 minutes' WHERE driver=2");
+ await expect(checkout(rt,destination('2026-11-28T18:59:00-05:00','Belén'))).rejects.toThrow('horario');
+ await checkout(rt,destination('2026-11-28T19:00:00-05:00','Belén'));
+ await expect(checkout(rt,destination('2026-11-28T19:44:00-05:00','Envigado'))).rejects.toThrow('horario');
+ await checkout(rt,destination('2026-11-28T19:45:00-05:00','Envigado'));
+ const g=(await readScheduledGroups(rt.db,'2026-11-28')).groups;
+ expect(g.map((x:any)=>x.driver)).toEqual([1,2,1,2]);
+ expect(g.map((x:any)=>(+new Date(x.ends_at)-+new Date(x.starts_at))/60000)).toEqual([60,75,60,60]);
 }finally{await rt.db.close();}},30000);
-it('allows another group in a full group’s area when the second driver is free',async()=>{const rt=await fixture();try{for(let i=0;i<4;i++)await checkout(rt,destination('2026-11-28T18:00:00-05:00'));const g=(await readScheduledGroups(rt.db,'2026-11-28')).groups;expect(g.map((x:any)=>x.orders.length).sort()).toEqual([1,3]);expect(new Set(g.map((x:any)=>x.driver)).size).toBe(2);}finally{await rt.db.close();}},30000);
+
+it('blocks a fourth order at the same minute in a normalized area even with a free driver',async()=>{
+ const rt=await fixture();try{
+  const start='2026-11-28T18:07:00-05:00';
+  for(const area of ['Laureles-Estadio',' LAURÉLES  Estadio ','laureles-estadio'])await checkout(rt,destination(start,area));
+  const options=await availableScheduledTimes(rt.db,{...destination(start),date:'2026-11-28',requestedAt:start});
+  expect(options.some((o:any)=>Date.parse(o.startsAt)===Date.parse(start))).toBe(false);
+  await expect(checkout(rt,destination(start))).rejects.toThrow('horario');
+  await checkout(rt,destination('2026-11-28T18:08:00-05:00'));
+  const {groups}=await readScheduledGroups(rt.db,'2026-11-28');
+  expect(groups.map((g:any)=>g.orders.length)).toEqual([3,1]);
+ }finally{await rt.db.close();}
+},30000);
+
+it('requires the new pin to be within 2 km of every member of the planned group',async()=>{
+ const rt=await fixture();try{
+  // Both outer points are 1.56 km from the first, but over 3 km apart.
+  for(const lat of [6.245,6.259,6.231])await checkout(rt,destination(undefined,undefined,{lat,lng:-75.595}));
+  const {groups}=await readScheduledGroups(rt.db,'2026-11-28');
+  expect(groups.map((g:any)=>g.orders.length).sort()).toEqual([1,2]);
+ }finally{await rt.db.close();}
+},30000);
+
+it('moves a cancelled booking once and retires its old checkout key without deleting the window',async()=>{
+ const rt=await fixture();try{
+  const phone='+573001234567',oldKey=randomUUID(),key=randomUUID(),replacement=destination('2026-11-29T21:40:00-05:00');
+  const order=await checkout(rt,destination(),oldKey);
+  const move=()=>rt.db.transaction(async tx=>{
+   const prepared=await prepareScheduledCheckout(tx,replacement,phone,key);
+   if(prepared.prior)return prepared.prior;
+   const response={orderId:order.orderId};
+   await replaceScheduledCheckout(tx,prepared,order.orderId,phone,key,response);
+   await tx.query("UPDATE orders SET status='confirmed' WHERE id=$1",[order.orderId]);
+   return response;
+  });
+  await expect(move()).rejects.toThrow('reprogramar');
+  await rt.db.query("UPDATE orders SET status='cancelled' WHERE id=$1",[order.orderId]);
+  expect(await move()).toEqual(await move());
+  await expect(checkout(rt,destination(),oldKey)).rejects.toMatchObject({code:'reservation_expired'});
+  expect((await rt.db.query('SELECT order_id,checkout_key FROM scheduled_bookings')).rows).toEqual([{order_id:order.orderId,checkout_key:key}]);
+  expect((await rt.db.query("SELECT ends_at FROM delivery_windows WHERE scheduled_kind='delivery' ORDER BY starts_at")).rows)
+   .toEqual([{ends_at:'2026-11-28T23:50:00.000Z'},{ends_at:'2026-11-30T03:00:00.000Z'}]);
+ }finally{await rt.db.close();}
+},30000);
 
 it('shows three welcome options, sends both menu images and resumes ordering after a temporary pause',async()=>{
  const rt=await fixture(),phone='+573009876543';

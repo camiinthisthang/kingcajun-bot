@@ -39,6 +39,8 @@ export function parseBankMail(message){
  const fingerprint=digest([m[3],m[4],payer,amount,receivedAt].join('|'));
  return {amount,payer,receivedAt,fingerprint};
 }
+// Bold orders are reconciled by the website, even for the same customer and amount.
+const excludeBold = "NOT EXISTS (SELECT 1 FROM payments p WHERE p.order_id=o.id AND p.provider='bold')";
 export async function reconcileBankMail(db,message,now=new Date(),targetOrderId=null){
  const parsed=parseBankMail(message);
  return db.transaction(async tx=>{
@@ -49,7 +51,7 @@ export async function reconcileBankMail(db,message,now=new Date(),targetOrderId=
   if(parsed.reason)return insert('ignored',parsed.reason);
   const key='bank:gmail:'+message.id;
   if((await tx.query("SELECT 1 FROM payments WHERE status='confirmed' AND raw_payload_json->'evidenceKeys' ? $1",[key])).rowCount)return insert('already_recorded','Pago registrado previamente por el equipo');
-  const candidates=(await tx.query(`SELECT o.*,w.starts_at,w.ends_at,c.phone_e164 FROM orders o JOIN delivery_windows w ON w.id=o.delivery_window_id JOIN customers c ON c.id=o.customer_id WHERE o.status='awaiting_payment' AND o.full_payment_required=TRUE AND o.total_cop=$1 AND o.created_at<=$2::timestamptz+interval '1 minute' AND o.created_at>=$2::timestamptz-interval '24 hours'`,[parsed.amount,parsed.receivedAt])).rows.filter(o=>normalizePayer(o.delivery_coverage?.paymentPayerName)===parsed.payer);
+  const candidates=(await tx.query(`SELECT o.*,w.starts_at,w.ends_at,c.phone_e164 FROM orders o JOIN delivery_windows w ON w.id=o.delivery_window_id JOIN customers c ON c.id=o.customer_id WHERE o.status='awaiting_payment' AND o.full_payment_required=TRUE AND ${excludeBold} AND o.total_cop=$1 AND o.created_at<=$2::timestamptz+interval '1 minute' AND o.created_at>=$2::timestamptz-interval '24 hours'`,[parsed.amount,parsed.receivedAt])).rows.filter(o=>normalizePayer(o.delivery_coverage?.paymentPayerName)===parsed.payer);
   if(candidates.length!==1)return insert('review',candidates.length?'Más de un pedido coincide':'No hay un pedido con el mismo titular y valor');
   const o=candidates[0];if(targetOrderId&&o.id!==targetOrderId)return {status:'unrelated'};
   if(!(await tx.query('SELECT 1 FROM bank_mail_checks WHERE order_id=$1',[o.id])).rowCount)return {status:'not_requested'};
@@ -72,8 +74,8 @@ export async function googleToken(env,params){const r=await fetch('https://oauth
 export async function gmailGet(token,path){const r=await fetch('https://gmail.googleapis.com/gmail/v1/users/me/'+path,{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('No se pudo leer Gmail ('+r.status+').');return r.json();}
 // A receipt creates one durable, bounded check. Repeated screenshots never reset it.
 export async function requestBankMailCheck(db,{phone,publicId,receiptId},now=new Date()){
- const rows=(await db.query(`SELECT o.* FROM orders o JOIN customers c ON c.id=o.customer_id WHERE c.phone_e164=$1 AND o.status='awaiting_payment' AND o.full_payment_required=TRUE AND ($2::text IS NULL OR o.public_id=$2)`,[phone,publicId??null])).rows;
- if(!rows.length&&publicId){const paid=(await db.query(`SELECT 1 FROM orders o JOIN customers c ON c.id=o.customer_id WHERE o.public_id=$1 AND c.phone_e164=$2 AND o.status='confirmed' AND (SELECT COALESCE(sum(amount_cop),0) FROM payments WHERE order_id=o.id AND status='confirmed')>=o.total_cop`,[publicId,phone])).rowCount;if(paid)return {status:'matched'};}
+ const rows=(await db.query(`SELECT o.* FROM orders o JOIN customers c ON c.id=o.customer_id WHERE c.phone_e164=$1 AND o.status='awaiting_payment' AND o.full_payment_required=TRUE AND ${excludeBold} AND ($2::text IS NULL OR o.public_id=$2)`,[phone,publicId??null])).rows;
+ if(!rows.length&&publicId){const paid=(await db.query(`SELECT 1 FROM orders o JOIN customers c ON c.id=o.customer_id WHERE o.public_id=$1 AND c.phone_e164=$2 AND o.status='confirmed' AND ${excludeBold} AND (SELECT COALESCE(sum(amount_cop),0) FROM payments WHERE order_id=o.id AND status='confirmed')>=o.total_cop`,[publicId,phone])).rowCount;if(paid)return {status:'matched'};}
  if(rows.length!==1)return {status:rows.length?'review':'not_applicable'};
  const o=rows[0],expires=+new Date(o.payment_expires_at);
  if(!receiptId||!o.delivery_coverage?.paymentPayerName||!Number.isFinite(expires)||expires<=+now)return {status:'review'};

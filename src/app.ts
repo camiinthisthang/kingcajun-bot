@@ -1,3 +1,4 @@
+import { registerWebsiteRoutes } from './website-routes.js';
 import {responseImages} from './services/restaurant-information.js';
 import {applyStaffConfirmation,isStaffOrderConfirmation,isStaffResumeCommand} from '../admin-dashboard/src/staff-confirmations.mjs';
 import {staffDraftCreator} from './services/staff-orders.js';
@@ -43,6 +44,8 @@ export function createApp(cfg: Config, runtime: Runtime, liveTest?: Runtime) {
     if (safeEqual(String(req.header('x-internal-api-key') ?? ''), cfg.INTERNAL_API_KEY)) return next();
     return res.status(401).json({ error: 'unauthorized' });
   };
+
+  registerWebsiteRoutes(app, cfg, runtime, safeEqual);
 
   app.get('/health', async (_req, res) => {
     try {

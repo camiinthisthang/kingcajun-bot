@@ -5,7 +5,7 @@ import {DateTime} from 'luxon';
 import type {Db} from '../db/index.js';
 import type {Config} from '../config.js';
 import type {InboundMessage} from '../types.js';
-import type {OrderService} from './orders.js';
+import {assertScheduledCart,type OrderService} from './orders.js';
 import type {MessagingService} from './messaging.js';
 import {availableScheduledTimes,serviceDates,validPoint,ZONE,policy} from '../../admin-dashboard/src/scheduled-orders.mjs';
 import {coordinatePair,googleMapsUrl,pointFromGoogleUrl} from '../../admin-dashboard/public/location-utils.js';
@@ -72,7 +72,7 @@ export async function handleScheduledConversation(db:Db,cfg:Config,orders:OrderS
   await say(c.kind==='delivery'?'¿A qué hora quieres recibir tu domicilio? Entregamos de 6 a 10 p. m.; cuenta con un margen de 15–20 minutos después de la hora elegida. Por ejemplo: 6:30 p. m.':'¿A qué hora quieres recoger tu pedido? Por ejemplo: 7:30 p. m.',[{id:'kc:order:dates',title:'Cambiar día'},human]);
  };
  const reviewTime=async(startsAt:string)=>{
-  c.startsAt=startsAt;c.total=c.subtotal+(c.kind==='delivery'?15000:0);c.menuVersion=orders.menuVersion();c.step='review';await save();
+  c.startsAt=startsAt;c.total=c.subtotal+(c.kind==='delivery'?policy.deliveryFeeCop:0);c.menuVersion=orders.menuVersion();c.step='review';await save();
   await say(`Revisa tu pedido:\n${c.summary}\n\n${c.kind==='delivery'?'Domicilio: $15.000':'Recogida: sin costo de domicilio'}\n*Total: ${cop(c.total)}*\n📍 ${c.address}\n🕒 ${promiseLabel(c)}\n\nAl confirmar reservamos el cupo por 15 minutos. El pedido queda confirmado cuando el equipo verifica el pago completo.`,[{id:'kc:order:confirm:'+c.key,title:'Confirmar pedido'},{id:'kc:order:edit',title:'Cambiar productos'},human]);
  };
  const offerTimes=async(body:string,options:any[])=>{
@@ -103,8 +103,7 @@ export async function handleScheduledConversation(db:Db,cfg:Config,orders:OrderS
    if([...quantities.values()].some(q=>q>20))throw Error('La cantidad máxima por producto es 20.');
    c.cart=[...quantities].map(([menuItemId,quantity])=>({menuItemId,quantity,customization:{spice:'Suave',sauce:'Salsa de la casa'}}));
    const selected=menu.filter((i:any)=>quantities.has(i.id));
-   if(selected.some((i:any)=>i.sku==='KC-20261122-king-addon')&&!selected.some((i:any)=>JSON.parse(i.metadata_json).product_type==='set'))throw Error('La pata de cangrejo rey de $250.000 es un adicional para un combo. Agrega un combo o elige la pata individual de $252.000.');
-   if(!selected.some((i:any)=>i.category==='plate'))throw Error('Agrega al menos un plato a tu pedido.');
+   assertScheduledCart(selected);
    c.summary=c.cart.map((l:any)=>{const i:any=menu.find((i:any)=>i.id===l.menuItemId);return `${l.quantity} × ${i.name} — ${cop(i.price_cop*l.quantity)}`;}).join('\n');
    c.subtotal=c.cart.reduce((sum:number,l:any)=>sum+(menu.find((i:any)=>i.id===l.menuItemId) as any).price_cop*l.quantity,0);
    if(c.kind==='pickup'){c.address=restaurantAddress;await showDates();}

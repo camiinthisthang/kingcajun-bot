@@ -20,12 +20,21 @@ async function savedOrderMessage(tx:DbClient,cfg:Config,id:string){
  const o=(await tx.query<any>(`SELECT o.*,w.starts_at,w.ends_at,COALESCE((SELECT SUM(amount_cop) FROM payments WHERE order_id=o.id AND status='confirmed'),0)::int AS paid FROM orders o JOIN delivery_windows w ON w.id=o.delivery_window_id WHERE o.id=$1`,[id])).rows[0];
  const lines=(await tx.query<any>('SELECT * FROM order_line_items WHERE order_id=$1 ORDER BY id',[id])).rows;
  const remaining=Math.max(0,o.total_cop-o.paid),pending=o.status==='awaiting_payment',reviewingPayment=o.status==='payment_review';
- const pendingAmount=(await tx.query<any>("SELECT COALESCE(SUM(amount_cop),0)::int AS amount FROM payments WHERE order_id=$1 AND provider='manual_transfer' AND status='pending'",[id])).rows[0].amount;
+ const {pendingAmount,bold}=(await tx.query<{pendingAmount:number;bold:boolean}>(`
+  SELECT COALESCE(SUM(amount_cop) FILTER (WHERE provider='manual_transfer' AND status='pending'),0)::int AS "pendingAmount",
+         COALESCE(bool_or(provider='bold'),false) AS bold
+  FROM payments WHERE order_id=$1`,[id])).rows[0]!;
  const due=o.full_payment_required?remaining:Math.min(remaining,pendingAmount||remaining);
+ let instructions='';
+ if(remaining&&!reviewingPayment&&(pending||o.full_payment_required)){
+  instructions=bold
+   ? '\n\nConsulta el estado de tu pago con Bold en la web donde hiciste el pedido.'
+   : `\n\n${o.full_payment_required?fullPaymentInstructions(cfg.MANUAL_TRANSFER_INSTRUCTIONS):cfg.MANUAL_TRANSFER_INSTRUCTIONS}\nValor a transferir: *${cop(due)}*\nReferencia: ${o.public_id}\nEnvía el comprobante por este chat. Confirmaremos tu pedido cuando el equipo verifique ${o.full_payment_required?'el pago completo':'el abono acordado'}.`;
+ }
  const method=o.delivery_coverage?.method??o.delivery_coverage?.preference;
  const items=lines.map(l=>`• ${saleLineLabel(l.item_name_snapshot,l.quantity,l.customization_json)}${l.customization_json?.spice?' · '+l.customization_json.spice:''} · ${cop(l.line_total_cop)}`).join('\n');
  return `${reviewingPayment?'🧾 *Comprobante en revisión*':pending?(o.full_payment_required?'🧾 *Pedido registrado · pendiente de pago completo*':'🧾 *Pedido registrado · pendiente del abono acordado*'):o.delivery_coverage?.needsReview?'🧾 *Pedido registrado · entrega por revisar*':'✅ *Pedido confirmado*'}\nReferencia: *${o.public_id}*\n\n${items}\n\n📅 ${windowLabel(o.starts_at,o.ends_at,cfg.BUSINESS_TIMEZONE)}\n${['pickup','own_courier'].includes(method)?'📦 Recogida en El Poblado':o.delivery_address}\nDomicilio: ${cop(o.delivery_fee_cop-o.delivery_discount_cop)}\n\n*Total: ${cop(o.total_cop)}*${o.paid?'\nPago recibido: '+cop(o.paid):''}\n*Saldo pendiente: ${cop(remaining)}*`+
-  (remaining&&!reviewingPayment&&(pending||o.full_payment_required)?`\n\n${o.full_payment_required?fullPaymentInstructions(cfg.MANUAL_TRANSFER_INSTRUCTIONS):cfg.MANUAL_TRANSFER_INSTRUCTIONS}\nValor a transferir: *${cop(due)}*\nReferencia: ${o.public_id}\nEnvía el comprobante por este chat. Confirmaremos tu pedido cuando el equipo verifique ${o.full_payment_required?'el pago completo':'el abono acordado'}.`:'')+
+  instructions+
   (reviewingPayment?'\n\nEl equipo está revisando el comprobante; no necesitas pagar otra vez.':'')+
   (o.delivery_coverage?.needsReview?'\n\nEl equipo revisará la dirección; la confirmación final requiere verificar la cobertura.':'')+'\n\n'+deliveryWindowNotice(o.delivery_coverage);
 }

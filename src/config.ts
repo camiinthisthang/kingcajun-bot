@@ -70,6 +70,10 @@ export const configSchema = z.object({
   BANCOLOMBIA_CALLBACK_API_KEY: z.string().default(''),
   ADMIN_API_KEY: z.string().default(''),
   INTERNAL_API_KEY: z.string().default('local-dev-key'),
+  WEBSITE_BOOKING_KEY: z.string().optional(),
+  WEBSITE_PAYMENT_KEY: z.string().optional(),
+  WEBSITE_PAYMENT_ACCOUNT: z.string().optional(),
+  WEBSITE_COVERAGE_REVISION: z.string().optional(),
   REMINDER_POLL_MS: z.coerce.number().int().positive().default(60_000)
 }).superRefine((value, ctx) => {
   if (value.AI_ORDERING_ENABLED && (!value.OPENAI_API_KEY.trim() || value.PAYMENT_PROVIDER !== 'cash_on_delivery')) {

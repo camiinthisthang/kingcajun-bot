@@ -88,6 +88,10 @@ export async function applyStaffConfirmation(db,event,now=new Date(),options={})
   if(orders.length>1||orders.length===1&&!refs.length&&draft?.orderingOptIn&&draft?.cart?.length)return finish('needs_review','Hay varios pedidos o un borrador activo; envía CONFIRMADO seguido de la referencia KC-… para elegir un pedido registrado.');
   if(!orders.length&&(refs.length||!options.createDraft))return finish('needs_review','No hay un pedido completo registrado para este mensaje. Revisar los datos que faltan en el chat.');
   let order=orders[0];
+  // An informal confirmation also sends transfer instructions for unpaid orders.
+  if(order?.status==='awaiting_payment'&&(await tx.query("SELECT 1 FROM payments WHERE order_id=$1 AND provider='bold'",[order.id])).rowCount){
+   return finish('needs_review','Este pedido se paga en la web. Verifica el estado del pago en Bold.',order.id);
+  }
   await tx.exec('SAVEPOINT staff_order');
   try{
    if(!order){

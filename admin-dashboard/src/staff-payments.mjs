@@ -18,6 +18,7 @@ export async function recordStaffPayment(tx,orderId,event,evidence,now=new Date(
  requireValue(target>=received,'El total indicado es menor a lo ya registrado. Revisa el pago en operaciones.',409);
  requireValue(target<=order.total_cop,'El monto supera el total del pedido. Revisa si incluye otro pedido o un pago de más.',409);
  if(target===received)return {amountCop:0,totalPaidCop:received,alreadyRecorded:true};
+ requireValue(!payments.some(p=>p.provider==='bold'),'Este pedido se paga en la web. Verifica el estado del pago en Bold.',409);
  requireValue(evidence.previousPaidCop===received,'El pago cambió durante la revisión. Revisa el saldo y envía CONFIRMADO de nuevo.',409);
  const priorKeys=payments.filter(p=>p.status==='confirmed').flatMap(p=>p.raw_payload_json?.evidenceKeys??[]);
  requireValue(!(evidence.keys??[]).some(key=>priorKeys.includes(key)),'Ese comprobante ya fue contabilizado. Si llegó otro pago, indica solo ese nuevo abono con CONFIRMADO 50.000.',409);

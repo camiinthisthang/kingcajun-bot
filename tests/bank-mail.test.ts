@@ -1,9 +1,12 @@
-import {it,expect,vi} from 'vitest';import {randomBytes,randomUUID} from 'node:crypto';import{DateTime}from'luxon';
+import {it,expect,vi,beforeEach,afterEach} from 'vitest';import {randomBytes,randomUUID} from 'node:crypto';import{DateTime}from'luxon';
 import{parseBankMail,reconcileBankMail,pollBankMail,requestBankMailCheck,seal,unseal}from'../admin-dashboard/src/bank-mail.mjs';
 import{openOrderDb}from'../admin-dashboard/src/db.mjs';
 import{createTestDb}from'../src/db/index.js';import{configSchema}from'../src/config.js';import{buildRuntime as localRuntime}from'../src/runtime.js';
 const buildRuntime=process.env.SCHEDULED_RELEASE?(await import('../tmp/grouped-ordering-20261124/bot-release/dist/src/runtime.js')).buildRuntime:localRuntime;
 import{publishOpeningMenu}from'../admin-dashboard/src/opening-menu.mjs';
+// The pickup and the bank alert both belong to opening week.
+beforeEach(() => { vi.useFakeTimers({toFake:['Date'], now:new Date('2026-11-24T10:00:00-05:00')}); });
+afterEach(() => { vi.useRealTimers(); });
 function mail({id=randomUUID(),payer='CLIENTE PRUEBA',amount='87,000.00',auth=true,key='0000000000',date=new Date(),html=true}={}){const at=DateTime.fromJSDate(date).setZone('America/Bogota');const text=`Bancolombia: KING CAJUN, recibiste un pago de ${payer} por $${amount} en tu cuenta *0000 conectado a la llave ${key} el ${at.toFormat('dd/MM/yyyy')} a las ${at.toFormat('HH:mm')}.`;return {id,internalDate:String(+date),payload:{mimeType:html?'text/html':'text/plain',headers:[{name:'From',value:'alertasynotificaciones@ayn.notificacionesbancolombia.com'},{name:'Authentication-Results',value:auth?'mx.google.com; dkim=pass header.i=@ayn.notificacionesbancolombia.com; dmarc=pass header.from=ayn.notificacionesbancolombia.com':'mx.google.com; dkim=fail; dmarc=fail'}],body:{data:Buffer.from(html?'<p>&nbsp;'+text+'</p>':text).toString('base64url')}}};}
 it('reads the actual bank HTML amount format and rejects unauthenticated or unrelated payments',()=>{expect(parseBankMail(mail())).toMatchObject({amount:87000,payer:'CLIENTE PRUEBA'});expect(parseBankMail(mail({auth:false})).reason).toBeTruthy();expect(parseBankMail(mail({key:'1234567890'})).reason).toBeTruthy();expect(parseBankMail(mail({amount:'87.000,00'})).reason).toBeTruthy();const forwarded=mail();forwarded.payload.headers[0].value='client@gmail.com';expect(parseBankMail(forwarded).reason).toBeTruthy();});
 it('encrypts refresh tokens and detects ciphertext tampering',()=>{const key=randomBytes(32).toString('base64'),enc=seal({refresh_token:'test-secret'},key);expect(enc).not.toContain('test-secret');expect(unseal(enc,key)).toEqual({refresh_token:'test-secret'});const b=Buffer.from(enc,'base64');b[20]^=1;expect(()=>unseal(b.toString('base64'),key)).toThrow();});

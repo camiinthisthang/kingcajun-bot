@@ -160,8 +160,27 @@ export async function reconcile(tx, run, now = new Date()) {
       run.audit.push({type:'sourceAdded',orderId:o.id,reason:`${o.public_id} · confirmado en WhatsApp`,at:now.toISOString()});
     } catch (error) { issues.push({reference:o.public_id,reason:error.message}); }
   }
-  // Missing source records also fail closed instead of leaving orphan quantities.
-  for (const saved of run.orders.filter(o => o.sourceOrderId && !o.cancelled)) if (!rows.some(o=>o.id===saved.sourceOrderId)) issues.push({reference:saved.reference,reason:'Pedido de origen no encontrado en esta fecha. Revisa antes de cocinar.'});
+  // A replacement keeps its order ID. Retire only the exact prior window,
+  // even if both cancellation and replacement happened between refreshes.
+  const missing = run.orders.filter(saved => saved.sourceOrderId && !saved.cancelled &&
+    !rows.some(row => row.id === saved.sourceOrderId));
+  if (missing.length) {
+    const moved = (await tx.query(`SELECT id, delivery_coverage->>'replacedWindowId' AS old_window
+      FROM orders WHERE id=ANY($1::uuid[]) AND delivery_coverage ? 'replacedWindowId'
+      AND delivery_window_id::text<>delivery_coverage->>'replacedWindowId'`,
+      [missing.map(saved => saved.sourceOrderId)])).rows;
+    for (const saved of missing) {
+      if (moved.some(row => row.id === saved.sourceOrderId && row.old_window === saved.deliveryWindowId)) {
+        saved.cancelled = true;
+        saved.cancelledAt = now.toISOString();
+        saved.cancellationReason = 'Domicilio reprogramado para otra fecha';
+        run.audit.push({type:'sourceCancelled',orderId:saved.id,reason:saved.cancellationReason,at:saved.cancelledAt});
+        if (run.phase !== 'planning') changedAfterFreeze = true;
+      } else {
+        issues.push({reference:saved.reference,reason:'Pedido de origen no encontrado en esta fecha. Revisa antes de cocinar.'});
+      }
+    }
+  }
   if (changedAfterFreeze) {
     run.audit.push({type:'sourceReview',reason:'Cambio posterior al cierre: se invalidaron las comprobaciones de bolsas. Revisa sobrantes y etiquetas.',previousPacked:structuredClone(run.packed),at:now.toISOString()});
     run.packed = {}; run.needsSourceReview = true;

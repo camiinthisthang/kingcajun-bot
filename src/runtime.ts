@@ -1,3 +1,5 @@
+import { bookingSchema } from './services/website-store.js';
+import { paymentSchema } from './services/website-payments.js';
 import {migrateBankMail} from '../admin-dashboard/src/bank-mail.mjs';
 import {migrateScheduledOrders} from '../admin-dashboard/src/scheduled-orders.mjs';
 import {migrateTableService} from '../admin-dashboard/src/table-service.mjs';
@@ -26,7 +28,11 @@ export async function buildRuntime(cfg: Config, dbOverride?: Db, refreshCatalog:
     : cfg.WHATSAPP_PROVIDER === '360dialog' ? new Dialog360WhatsAppProvider(cfg) : new DemoWhatsAppProvider();
   const paymentProvider: PaymentProvider = cfg.PAYMENT_PROVIDER === 'cash_on_delivery' ? new CashOnDeliveryPaymentProvider() : cfg.PAYMENT_PROVIDER === 'bancolombia' ? new BancolombiaPaymentProvider(cfg) : cfg.PAYMENT_PROVIDER === 'manual_transfer' ? new ManualTransferPaymentProvider(cfg) : new DemoPaymentProvider(cfg);
   if(cfg.POS_RUNTIME_ENABLED){await migrateTableService(db);await migratePos(db);}
-  if(cfg.SCHEDULED_ORDERING_ENABLED)await migrateScheduledOrders(db);
+  if (cfg.SCHEDULED_ORDERING_ENABLED) {
+    await migrateScheduledOrders(db);
+    await db.exec(bookingSchema);
+    await db.exec(paymentSchema);
+  }
   if(cfg.BANK_MAIL_ENABLED)await migrateBankMail(db);
   const orders = new OrderService(db, cfg, paymentProvider);
   await orders.loadMenu();

@@ -13,6 +13,10 @@ The original working repository remains private because it contains operational 
 - Shared PostgreSQL/PGlite persistence, kitchen tickets, table ordering, and private invitation reservations.
 - Onto models for restaurant and delivery workflows.
 
+## Website orders
+
+The [website booking API](docs/website-booking.md) shares the scheduled WhatsApp checkout, driver groups, payment records and kitchen tickets. It is disabled by default.
+
 ## Local setup
 
 Requires Node.js 24 or newer and npm.
