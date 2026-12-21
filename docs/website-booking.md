@@ -13,7 +13,7 @@ Enable status delivery to the existing authenticated WhatsApp webhook. The sende
 
 The worker reclaims abandoned attempts before dispatch and retries definite transient failures with backoff. After dispatch, an interrupted attempt waits for provider evidence. If none arrives, check the provider delivery history for that order before contacting the customer. The bot records the uncertainty under `message_outbox.last_error`.
 
-Use JSON `POST` under `/internal/booking/v1/` with the corresponding secret in `x-internal-api-key`. The verifier uses the payment key for `checkouts/bind`, `checkouts/read` and `payment-results`. All other internal operations require the booking key. Success returns `{ "data": ... }`. No login is required for customers. The backend derives a stable opaque `customerId` from the protected guest session. Never accept a customer ID, coverage decision or payment assertion directly from a browser. A phone number is only contact information.
+Use JSON `POST` under `/internal/booking/v1/` with the corresponding secret in `x-internal-api-key`. The verifier uses the payment key for `checkouts/bind`, `checkouts/read`, `payment-results` and `payment-results/read`. All other internal operations require the booking key. Success returns `{ "data": ... }`. No login is required for customers. The backend derives a stable opaque `customerId` from the protected guest session. Never accept a customer ID, coverage decision or payment assertion directly from a browser. A phone number is only contact information.
 
 ## Make a reservation
 
@@ -59,6 +59,9 @@ Set `account` to the mode and merchant identifier joined with a colon, e.g. `tes
 1. Bind the verified booking to the accepted checkout through `checkouts/bind`. Supply `customerId`, `bookingId`, `project`, `account`, payment `subject`, checkout `operation`, Bold `providerReference`, `totalCop` and `expiresAt`. The first successful binding is immutable.
 2. Read that binding through `checkouts/read` with `project`, `account` and either `operation` or `providerReference`. The binding survives expiry for reconciliation.
 3. The verifier sends `payment-results` with `account`, `project`, `providerReference`, `reviewRequired` (true sends the movement to staff review), `eventId`, `providerPaymentId`, `bookingId`, `reference` (the receipt's `paymentReference`), `currency` (`COP`), `amountCop` (positive integer) and `status` (`confirmed`). Keep this endpoint private. It expects the verifier to authenticate the original Bold webhook.
+4. To recover a lost reply, send the same request to `payment-results/read` with the payment key. This read-only operation returns the stored decision and its exact `payment` event. A missing or mismatched movement returns 404. Keep the report pending until the precise receipt can be verified. The booking status alone cannot confirm a payment.
+
+For website payments, `providerPaymentId` is the opaque Onto receipt ID assigned to one verified transfer in this project. Onto maps duplicate Bold notices and voucher lookups for the same account and transfer to the same ID. Staff can match that ID to the website settlement, then use `providerReference` as the Bold checkout reference in the merchant dashboard. `eventId` identifies the report, derived from the account and the receipt ID.
 
 The response contains `bookingId` and `outcome`. Only `confirmed` clears a live hold. Repeating a notification or payment returns its recorded outcome. `review` preserves mismatched, additional, cancelled or late payment evidence for reconciliation. An expired or cancelled order stays released. Review records are stored in `website_payment_results` and the associated events in `webhook_events`.
 

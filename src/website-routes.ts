@@ -7,7 +7,7 @@ import type { Runtime } from './runtime.js';
 import * as schema from './services/website-input.js';
 import { cancel, offers, reserve } from './services/website-booking.js';
 import { lockSchedule, mutate, readOperation, receipt, refuse } from './services/website-store.js';
-import { recordWebsitePayment } from './services/website-payments.js';
+import { readWebsitePayment, recordWebsitePayment } from './services/website-payments.js';
 import { bindCheckout, checkoutLink, checkoutQuery, findCheckout } from './services/website-checkouts.js';
 
 export function registerWebsiteRoutes(app: Express, cfg: Config, runtime: Runtime,
@@ -28,10 +28,10 @@ export function registerWebsiteRoutes(app: Express, cfg: Config, runtime: Runtim
   const config = { key, coverageRevision };
 
   function route<S extends z.ZodTypeAny>(
-    path: string, body: S, access: 'read' | 'change' | 'payment',
+    path: string, body: S, access: 'read' | 'change' | 'payment' | 'payment-read',
     run: (tx: DbClient, input: z.output<S>, now: DateTime<true>) => Promise<unknown>
   ) {
-    const credential = access === 'payment' ? paymentKey! : key!;
+    const credential = access === 'payment' || access === 'payment-read' ? paymentKey! : key!;
     app.post('/internal/booking/v1/' + path, async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
       if (!safeEqual(req.header('x-internal-api-key') ?? '', credential)) {
@@ -41,7 +41,7 @@ export function registerWebsiteRoutes(app: Express, cfg: Config, runtime: Runtim
       if (!parsed.success) return res.status(400).json({ error: 'invalid_request' });
       try {
         const data = await runtime.db.transaction(async tx => {
-          if (access !== 'read') await lockSchedule(tx);
+          if (access === 'change' || access === 'payment') await lockSchedule(tx);
           return run(tx, parsed.data, DateTime.utc());
         });
         return res.json({ data });
@@ -77,6 +77,10 @@ export function registerWebsiteRoutes(app: Express, cfg: Config, runtime: Runtim
     bindCheckout(tx, input, account, now));
   route('checkouts/read', checkoutQuery, 'payment', (tx, input) =>
     findCheckout(tx, input, account));
+  route('payment-results/read', schema.payment, 'payment-read', (tx, input) => {
+    if (input.account !== account) refuse('wrong_account', 403);
+    return readWebsitePayment(tx, input);
+  });
   route('payment-results', schema.payment, 'payment', (tx, input, now) => {
     if (input.account !== account) refuse('wrong_account', 403);
     return recordWebsitePayment(tx, runtime.paymentEvents, input, now);

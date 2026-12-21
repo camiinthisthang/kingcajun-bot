@@ -34,10 +34,34 @@ export const paymentSchema = `
   );
 `;
 
+function paymentEvent(input: WebsitePayment) {
+  const { account, project, providerReference, providerPaymentId, eventId, reference, amountCop, status, currency } = input;
+  return JSON.stringify({ bookingId: input.bookingId.toLowerCase(), account, project, providerReference,
+    providerPaymentId, eventId, reference, amountCop, status, currency,
+    ...(input.reviewRequired && {reviewRequired:true}) });
+}
+
+// A booking status does not identify which of its transfers was accepted.
+// Only a committed event joined to its original binding and durable result
+// proves this exact report, including the review flag.
+export async function readWebsitePayment(tx: DbClient, input: WebsitePayment) {
+  const { bookingId, account, project, providerReference, providerPaymentId, eventId, reference, amountCop } = input;
+  const result = (await tx.query<{payment: WebsitePayment; outcome: Outcome; review_reason: string | null}>(`
+    SELECT e.payload_json AS payment, r.outcome, r.review_reason
+    FROM website_payment_results r
+    JOIN website_checkouts x ON x.order_id=r.order_id AND x.account=r.account
+    JOIN webhook_events e ON e.provider='bold' AND e.provider_event_id=$8 AND e.payload_json=$9::jsonb
+    WHERE r.provider_payment_id=$1 AND r.order_id=$2 AND r.account=$3 AND r.reference=$4
+      AND r.amount_cop=$5 AND x.project=$6 AND x.provider_reference=$7
+  `, [providerPaymentId, bookingId, account, reference, amountCop, project, providerReference, eventId, paymentEvent(input)])).rows[0];
+  if (!result) refuse('not_found', 404);
+  return { ...decision(result.payment.bookingId, result.outcome, result.review_reason), payment: result.payment };
+}
+
 // The authenticated payment endpoint holds the scheduling lock for this transaction.
 export async function recordWebsitePayment(tx: DbClient, service: PaymentService, input: WebsitePayment, now: DateTime) {
   const bookingId = input.bookingId.toLowerCase();
-  const { account, project, providerReference, providerPaymentId, eventId, reference, amountCop, status, currency } = input;
+  const { account, project, providerReference, providerPaymentId, eventId, reference, amountCop } = input;
   // Check the original terms even on replay. A matching late, cancelled or
   // short payment still needs to be recorded for staff to reconcile.
   const booking = (await tx.query<{reference: string; bound: boolean; order_status: string; already_received: boolean}>(`
@@ -54,9 +78,7 @@ export async function recordWebsitePayment(tx: DbClient, service: PaymentService
   if (!booking) refuse('not_found', 404);
   if (!booking.bound || booking.reference !== reference) refuse('payment_conflict');
 
-  const payload = JSON.stringify({ bookingId, account, project, providerReference,
-    providerPaymentId, eventId, reference, amountCop, status, currency,
-    ...(input.reviewRequired && {reviewRequired:true}) });
+  const payload = paymentEvent(input);
   const at = now.toUTC().toISO();
   const claimed = await tx.query(`
     INSERT INTO webhook_events (id, provider, provider_event_id, payload_json, received_at, processed_at)

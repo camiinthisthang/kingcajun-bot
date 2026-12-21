@@ -185,11 +185,12 @@ it('requires the original checkout and project even on replay and across equal-p
 });
 
 it('keeps an exact payment requiring review out of confirmations, including duplicate callbacks', async () => {
-  const { runtime, reserve, order, pay, read } = await fixture();
+  const { runtime, reserve, order, pay, read, post } = await fixture();
   const hold = await reserve(order);
   const event = { ...evidence(hold), reviewRequired: true };
   expect(await pay(event)).toMatchObject({outcome:'review', capacityHeld:true});
   expect((await pay({ ...event, eventId: randomUUID(), reviewRequired: false })).outcome).toBe('review');
+  expect(await post('payment-results/read', event, 200, paymentKey)).toEqual({payment:event, bookingId:hold.bookingId, outcome:'review', capacityHeld:true});
   expect((await read(hold.bookingId)).status).toBe('payment_review');
   expect((await runtime.db.query("SELECT id FROM message_outbox WHERE kind='order_confirmation'")).rowCount).toBe(0);
   expect((await runtime.db.query('SELECT review_reason FROM website_payment_results')).rows)
@@ -220,6 +221,33 @@ it('confirms a verified payment once, keeps duplicate money in review and protec
   expect(await read(hold.bookingId)).toMatchObject({ status: 'confirmed', refundStatus: null });
   expect((await runtime.db.query("SELECT id FROM message_outbox WHERE kind='order_confirmation'")).rowCount).toBe(1);
   expect((await runtime.db.query('SELECT * FROM website_payment_results')).rowCount).toBe(2);
+});
+
+it('reads only an exact committed payment event without replaying, holding or confirming it', async () => {
+  const { runtime, post, pickup, reserve, pay } = await fixture();
+  const hold = await reserve(pickup);
+  const first = evidence(hold), second = evidence(hold);
+  const read = (event: object, status = 200) => post('payment-results/read', event, status, paymentKey);
+  await post('payment-results/read', first, 401);
+  await read(first, 404);
+  const paid = await pay(first);
+  await read(second, 404);
+  const additional = await pay(second);
+  expect(additional).toEqual({bookingId:hold.bookingId, outcome:'review', capacityHeld:false});
+  for (const [report,result] of [[first,paid],[second,additional]]) {
+    expect(await read(report)).toEqual({...result,payment:report});
+    expect(await read(report)).toEqual({...result,payment:report});
+  }
+  await read({...first, account:'other-account'},403);
+  await read({...first, currency:'USD'},400);
+  for (const mismatch of [
+    {providerPaymentId:second.providerPaymentId}, {eventId:second.eventId}, {project:digest()},
+    {providerReference:digest().slice(0,43)}, {reference:'other'}, {bookingId:randomUUID()},
+    {amountCop:first.amountCop+1}, {reviewRequired:true}
+  ]) await read({...first, ...mismatch},404);
+  expect((await runtime.db.query("SELECT id FROM webhook_events WHERE provider='bold'")).rowCount).toBe(2);
+  expect((await runtime.db.query('SELECT * FROM website_payment_results')).rowCount).toBe(2);
+  expect((await runtime.db.query("SELECT id FROM message_outbox WHERE kind='order_confirmation'")).rowCount).toBe(1);
 });
 
 it('records each excess receipt separately without blocking the original cancellation or duplicating cash flow', async () => {
