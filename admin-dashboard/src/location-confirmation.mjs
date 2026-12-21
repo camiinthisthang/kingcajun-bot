@@ -1,4 +1,4 @@
-import {syncScheduledLocation} from './scheduled-location.mjs';
+import {websiteReservation} from './scheduled-location.mjs';
 import {randomUUID} from 'node:crypto';
 import {savedDispatchLocation,storedDispatchLocation,pointMapsLink} from '../public/location-utils.js';
 import {displayAddress,geocodeQuery} from '../public/operations-view.js';
@@ -37,8 +37,7 @@ export async function confirmReminderLocation(tx,row,now,scheduling){
   const p=check.proposal;
   if(!p.point||p.coverage?.status!=='inside')return {error:'Falta ubicar el punto y revisar el barrio antes de cambiar la dirección.'};
   if(coverage.capacityZone&&p.coverage?.destinationZone!==coverage.capacityZone)return {error:'Este cupo es exclusivo para Itagüí. El equipo debe revisar un cambio a otra zona antes de confirmar la dirección.'};
-  const conflict=await syncScheduledLocation(tx,scheduling,order,{point:p.point,address:p.address,area:p.coverage.label},now);
-  if(conflict)return {error:conflict};
+  if(await websiteReservation(tx,scheduling,order.id))return {error:'El equipo debe verificar la nueva ubicación de tu pedido web antes de cambiar el punto.'};
   const history=[...(coverage.locationHistory??[]),{address:order.delivery_address,point:coverage.dispatchLocation??null,changedAt:now.toISOString(),source:'customer_reminder'}].slice(-20);
   coverage={...coverage,status:p.coverage.status,label:p.coverage.label,policyVersion:p.coverage.policyVersion,needsReview:false,locationHistory:history,dispatchLocation:{...p.point,label:p.label??'',source:'customer_verified',sourceAddress:p.address,revision:randomUUID(),updatedAt:now.toISOString(),updatedBy:'customer · reminder_24h'}};
   await tx.query('UPDATE orders SET delivery_address=$2,delivery_coverage=$3::jsonb,updated_at=$4 WHERE id=$1',[order.id,p.address,JSON.stringify(coverage),now.toISOString()]);

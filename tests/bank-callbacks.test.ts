@@ -65,7 +65,7 @@ it('records late and cancelled bank credits after all released places have been 
   expect((await db.query("SELECT id FROM webhook_events WHERE provider='bancolombia' AND processed_at IS NOT NULL")).rowCount).toBe(3);
 });
 
-it('deduplicates bank events and preserves live review capacity and bank evidence', async () => {
+it('deduplicates bank events and preserves the bank callback payload and live review capacity', async () => {
   const { db, service, order, result } = await fixture();
   const paid = await order();
   expect(await service.confirm(paid)).toMatchObject({ confirmed: true });
@@ -74,10 +74,11 @@ it('deduplicates bank events and preserves live review capacity and bank evidenc
   expect(await result(paid.reference)).toMatchObject({ status: 'confirmed', payment: 'confirmed', refund_status: null });
   const mismatch = { ...await order(), amountCop: amount + 1 };
   expect(await service.confirm(mismatch)).toMatchObject({ mismatch: true });
-  await service.confirm({ ...mismatch, eventId: randomUUID(), status: 'failed' });
   expect(await result(mismatch.reference)).toMatchObject({
-    status: 'payment_review', payment: 'amount_mismatch', proof: { reportedAmountCop: amount + 1 }
+    status: 'payment_review', payment: 'amount_mismatch', proof: mismatch.raw
   });
+  await service.confirm({ ...mismatch, eventId: randomUUID(), status: 'failed' });
+  expect(await result(mismatch.reference)).toMatchObject({ status:'payment_review', payment:'failed', proof:mismatch.raw });
   expect((await schedulingState(db, date)).nightly).toBe(2);
   expect((await db.query('SELECT kind FROM message_outbox ORDER BY due_at')).rows)
     .toEqual([{ kind: 'reminder_24h' }, { kind: 'reminder_6h' }]);

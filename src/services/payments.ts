@@ -93,7 +93,8 @@ export class PaymentService {
     const now = website?.now ?? DateTime.utc();
     const at = now.toISO();
     if (event.status === 'failed') {
-      if (row.payment_status !== 'amount_mismatch' && row.order_status !== 'cancelled') {
+      if (row.order_status === 'cancelled') return { duplicate: false as const, cancelled: true as const, order: row };
+      if (row.order_status !== 'expired' || row.payment_status !== 'amount_mismatch') {
         await tx.query(`UPDATE payments SET status='failed', provider_payment_id=$1, raw_payload_json=$2::jsonb, updated_at=$3 WHERE id=$4`,
           [event.providerPaymentId, JSON.stringify(event.raw), at, row.payment_id]);
       }
@@ -101,7 +102,10 @@ export class PaymentService {
     }
 
     const mismatch = event.amountCop !== row.amount_cop || (!!website && event.amountCop !== row.total_cop);
-    const payload = mismatch ? { reportedAmountCop: event.amountCop, event: event.raw } : event.raw;
+    const cancelled = row.order_status === 'cancelled';
+    const expired = row.order_status === 'expired' ||
+      (row.order_status === 'awaiting_payment' && Date.parse(row.payment_expires_at) <= now.toMillis());
+    const payload = mismatch && (website || expired) ? { reportedAmountCop: event.amountCop, event: event.raw } : event.raw;
     await tx.query(`
       UPDATE payments SET status=$1, provider_payment_id=$2, raw_payload_json=$3::jsonb, confirmed_at=$4, updated_at=$5
       WHERE id=$6
@@ -109,9 +113,6 @@ export class PaymentService {
 
     // An elapsed hold has already released capacity even if the expiry sweep hasn't run.
     // payment_review consumes a slot, so it is only safe for a still-held booking.
-    const cancelled = row.order_status === 'cancelled';
-    const expired = row.order_status === 'expired' ||
-      (row.order_status === 'awaiting_payment' && Date.parse(row.payment_expires_at) <= now.toMillis());
     if (expired || cancelled) {
       await tx.query(`UPDATE orders SET status=$1, refund_status='pending', updated_at=$2 WHERE id=$3`,
         [cancelled ? 'cancelled' : 'expired', at, row.order_id]);

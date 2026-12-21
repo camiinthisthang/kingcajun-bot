@@ -1,5 +1,4 @@
 import {deliverWebsiteReceipt,recoverWebsiteReceipts} from './website-receipts.js';
-import { expireHolds } from './orders.js';
 import {DateTime} from 'luxon';
 import {locationCheck} from '../../admin-dashboard/src/location-confirmation.mjs';
 import {knownDeliveryContactDetails,needsDeliveryContacts} from './delivery-contacts.js';
@@ -16,6 +15,7 @@ import {reminderButtons,reminderButtonTemplateText} from './reminder-actions.js'
 
 export class ReminderService {
   private running = false;
+  private websiteRunning = false;
   constructor(private readonly db: Db, private readonly provider: WhatsAppProvider, private readonly cfg: Config) {}
 
   private async customerSessionOpen(phone: string, now: Date) {
@@ -29,33 +29,62 @@ export class ReminderService {
   }
 
   async runDue(asOf?: Date) {
+    const [chat, website] = await Promise.all([this.runChatDue(asOf), this.runWebsiteDue(asOf)]);
+    return {sent: chat.sent + website};
+  }
+
+  // Website retries never use a chat receipt slot or keep the chat poll busy.
+  private async runWebsiteDue(asOf?: Date) {
+    if (this.cfg.BOT_MODE !== 'ordering' || !this.cfg.SCHEDULED_ORDERING_ENABLED || this.websiteRunning) return 0;
+    this.websiteRunning = true;
     const now = asOf ?? new Date();
+    let sent = 0;
+    try {
+      try {
+        await this.db.query(`UPDATE orders o SET status='expired', updated_at=$1
+          FROM website_bookings b WHERE b.order_id=o.id
+            AND o.status='awaiting_payment' AND o.payment_expires_at <= $1`, [now.toISOString()]);
+      } catch { console.error('Website hold expiry deferred to next poll'); }
+      await recoverWebsiteReceipts(this.db,now);
+      const receipts = (await this.db.query<{id:string;phone_e164:string;public_id:string}>(`
+        SELECT m.id,c.phone_e164,o.public_id
+        FROM message_outbox m JOIN customers c ON c.id=m.customer_id
+        JOIN orders o ON o.id=m.order_id JOIN delivery_windows w ON w.id=o.delivery_window_id
+        WHERE m.kind='order_confirmation' AND m.status='pending' AND o.status='confirmed'
+          AND m.due_at<=$1 AND w.starts_at>$1 AND ($2=FALSE OR c.phone_e164=ANY($3::text[]))
+          AND EXISTS (SELECT 1 FROM payments p WHERE p.order_id=m.order_id AND p.provider='bold')
+        ORDER BY m.due_at LIMIT 20`, [now.toISOString(),!publicBotOpen(this.cfg),allowedWhatsAppNumbers(this.cfg)])).rows;
+      for (const receipt of receipts) {
+        try {
+          const checkedAt = asOf ?? new Date();
+          if (await isChatPaused(this.db,receipt.phone_e164,checkedAt)) continue;
+          const sessionOpen = await this.customerSessionOpen(receipt.phone_e164,checkedAt);
+          const missingTemplate = !sessionOpen && this.cfg.WHATSAPP_PROVIDER!=='demo'
+            && !this.cfg.WHATSAPP_PROGRESS_TEMPLATE?.trim();
+          if (await deliverWebsiteReceipt(this.db,this.provider,receipt,checkedAt,sessionOpen,missingTemplate)) sent++;
+        } catch { console.error('Website confirmation pending recovery'); }
+      }
+    } catch { console.error('Website confirmation poll deferred'); }
+    finally { this.websiteRunning = false; }
+    return sent;
+  }
+
+  async runChatDue(now=new Date()) {
     if (this.cfg.BOT_MODE !== 'ordering' || this.running) return { sent: 0 };
     this.running = true;
     let sent = 0;
     try {
-      if (this.cfg.SCHEDULED_ORDERING_ENABLED) {
-        try { await expireHolds(this.db, now.toISOString()); }
-        catch { console.error('Scheduled hold expiry deferred to next poll'); }
-      }
       try { sent+=await runQueuedOrderInvitations(this.db,this.cfg,now); }
       catch(error){ console.error('Queued invitation check failed',error instanceof Error?error.message:String(error)); }
-      await recoverWebsiteReceipts(this.db,now);
-      // Chat receipts use the original session limit. Website confirmations
-      // can still use the utility template up to the scheduled service time.
-      const receipts=(await this.db.query<any>(`WITH receipts AS (
-        SELECT m.*,c.phone_e164,o.public_id,o.status AS order_status,w.starts_at,
-          m.kind='order_confirmation' AND EXISTS(
-            SELECT 1 FROM payments p WHERE p.order_id=m.order_id AND p.provider='bold'
-          ) AS website
-        FROM message_outbox m JOIN customers c ON c.id=m.customer_id
-        LEFT JOIN orders o ON o.id=m.order_id LEFT JOIN delivery_windows w ON w.id=o.delivery_window_id
-        WHERE m.kind IN ('order_confirmation','reservation_instructions','deposit_confirmation','staff_order_confirmation','staff_resume','extras_payment_request','creator_submission')
-          AND m.status IN ('failed','pending') AND ($2=FALSE OR c.phone_e164=ANY($3::text[]))
-      ) SELECT * FROM receipts WHERE
-        (website AND status='pending' AND order_status='confirmed' AND due_at<=$4 AND starts_at>$4)
-        OR (NOT website AND attempts<4 AND created_at>$1 AND (kind IN ('staff_resume','creator_submission') OR order_status IN ('confirmed','awaiting_payment')))
-      ORDER BY CASE WHEN website THEN due_at ELSE created_at END LIMIT 20`,[new Date(Date.now()-23*3600000).toISOString(),!publicBotOpen(this.cfg),allowedWhatsAppNumbers(this.cfg),now.toISOString()])).rows;
+      // Retry committed order receipts separately from template reminders. Never
+      // create another order, and stop after four attempts / the messaging window.
+      const receipts=(await this.db.query<any>(`SELECT m.*,c.phone_e164 FROM message_outbox m JOIN customers c ON c.id=m.customer_id LEFT JOIN orders o ON o.id=m.order_id
+        WHERE m.kind IN ('order_confirmation','reservation_instructions','deposit_confirmation','staff_order_confirmation','staff_resume','extras_payment_request','creator_submission') AND m.status IN ('failed','pending') AND m.attempts<4
+        AND NOT (m.kind='order_confirmation' AND EXISTS (
+          SELECT 1 FROM payments p WHERE p.order_id=m.order_id AND p.provider='bold'
+        ))
+        AND m.created_at > $1 AND (m.kind IN ('staff_resume','creator_submission') OR o.status IN ('confirmed','awaiting_payment'))
+        AND ($2=FALSE OR c.phone_e164=ANY($3::text[])) ORDER BY m.created_at LIMIT 20`,[new Date(Date.now()-23*3600000).toISOString(),!publicBotOpen(this.cfg),allowedWhatsAppNumbers(this.cfg)])).rows;
       for(const receipt of receipts){
         if(receipt.kind==='creator_submission'){
           const chat=(await this.db.query<any>('SELECT context_json FROM conversations WHERE phone_e164=$1',[receipt.phone_e164])).rows[0];
@@ -74,14 +103,6 @@ export class ReminderService {
           }
         }
         if(receipt.kind!=='staff_order_confirmation'&&await isChatPaused(this.db,receipt.phone_e164,now))continue;
-        if(receipt.website){
-          const checkedAt = asOf ?? new Date();
-          const sessionOpen = await this.customerSessionOpen(receipt.phone_e164,checkedAt);
-          const missingTemplate = !sessionOpen && this.cfg.WHATSAPP_PROVIDER!=='demo'
-            && !this.cfg.WHATSAPP_PROGRESS_TEMPLATE?.trim();
-          if(await deliverWebsiteReceipt(this.db,this.provider,receipt,checkedAt,sessionOpen,missingTemplate))sent++;
-          continue;
-        }
         const claim=await this.db.query("UPDATE message_outbox SET status='sending',attempts=attempts+1 WHERE id=$1 AND status IN ('failed','pending') RETURNING id",[receipt.id]);if(!claim.rowCount)continue;
         try{
           if(['staff_order_confirmation','order_confirmation','reservation_instructions'].includes(receipt.kind)&&receipt.order_id){

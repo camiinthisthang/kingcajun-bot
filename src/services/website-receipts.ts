@@ -110,6 +110,13 @@ export async function recordWebsiteReceiptStatus(db: DbClient, raw: unknown, now
   const recipient = whatsappRecipient(event.recipient_id);
   const at = new Date(Number(event.timestamp)*1000);
   if (!recipient || +at > +now+60000) return;
+  // Most callbacks belong to ordinary chat. Only run website reconciliation
+  // for a tagged attempt or a previously acknowledged website message.
+  if (!event.biz_opaque_callback_data) {
+    const known = await db.query(`SELECT 1 FROM message_outbox
+      WHERE provider_message_id=$1 AND website_dispatched_at IS NOT NULL LIMIT 1`,[event.id]);
+    if (!known.rowCount) return;
+  }
   const delivered = event.status==='delivered' || event.status==='read';
   const failed = event.status==='failed';
   const transient = failed && event.errors?.some(e =>

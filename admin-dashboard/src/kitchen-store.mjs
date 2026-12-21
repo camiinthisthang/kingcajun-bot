@@ -49,7 +49,7 @@ export async function changeRun(db, id, input, now = new Date()) {
     const row = (await tx.query('SELECT version, document FROM kitchen_runs WHERE id=$1 FOR UPDATE', [id])).rows[0];
     requireValue(row, 'Jornada no encontrada.', 404);
     const before = structuredClone(row.document);
-    await reconcile(tx,row.document,now);
+    const source = await reconcile(tx,row.document,now);
     if (!isDeepStrictEqual(row.document,before)) {
       await tx.query('UPDATE kitchen_runs SET document=$1::jsonb,version=version+1,updated_at=now() WHERE id=$2',[JSON.stringify(row.document),id]);
       row.version++;
@@ -60,7 +60,10 @@ export async function changeRun(db, id, input, now = new Date()) {
     if (run.source === 'whatsapp') {
       requireValue(!['addOrder','cancel'].includes(input.action?.type), 'Los pedidos se crean y cancelan en WhatsApp. No los dupliques en cocina.', 409);
       requireValue(!run.sync.issues.length, 'Hay pedidos de WhatsApp que requieren revisión. Resuelve las incidencias antes de cocinar o empacar.', 409);
-      if (input.action?.type === 'start') requireValue(now >= new Date(run.freezeAfter), 'Espera a la hora de inicio de cocina indicada en la jornada.', 409);
+      if (input.action?.type === 'start') {
+        if (source?.websiteOnly) requireValue(now >= new Date(run.freezeAfter), 'Espera a la hora de inicio de cocina indicada en la jornada.', 409);
+        else requireValue(now > new Date(run.freezeAfter), 'Espera al cierre de pedidos y al plazo de cancelación de 12 horas antes de iniciar cocina.', 409);
+      }
       requireValue(!run.needsSourceReview || input.action?.type === 'acknowledgeSource', 'Cambió un pedido después de iniciar cocina. Revisa sobrantes y etiquetas, y confirma la revisión.', 409);
     }
     if (input.action?.type === 'acknowledgeSource') {

@@ -1,3 +1,5 @@
+import { DateTime } from 'luxon';
+import { cancelWebsiteBooking } from '../src/services/scheduled-cancellation.js';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -50,7 +52,14 @@ function input(kind: 'delivery' | 'pickup'): CreateOrderInput {
 }
 
 const event = (text: string) => ({phone,text,eventId:randomUUID(),sentAt:new Date().toISOString()});
-const cancel = (order: CreatedOrder) => rt.conversations.handle(event('CANCELAR ' + order.publicId));
+const website = (kind: 'delivery'|'pickup') => rt.db.transaction(tx =>
+  rt.orders.createWebsite(tx,{...input(kind),idempotencyKey:'web:'+randomUUID()}));
+const confirmWebsite = (order:CreatedOrder) => rt.db.transaction(tx => rt.paymentEvents.confirmWebsite(tx,{
+  orderId:order.orderId, account:'test-account', eventId:randomUUID(), providerPaymentId:randomUUID(),
+  reference:order.reference, amountCop:order.total
+}, DateTime.utc()));
+const cancel = (order: CreatedOrder, now: DateTime = DateTime.utc()) => rt.db.transaction(tx =>
+  cancelWebsiteBooking(tx,order.orderId,now,now));
 const pay = (order: CreatedOrder) => rt.db.transaction(tx =>
   recordStaffPayment(tx,order.orderId,event('CONFIRMADO'),{
     totalPaidCop:order.total, previousPaidCop:0, basis:'test', keys:[], evidenceIds:[], summary:'test'
@@ -62,64 +71,76 @@ const state = async (order: CreatedOrder) => (await rt.db.query(`
 const messages = async (kind: string) => (await rt.db.query<{body:string}>(
   'SELECT body FROM message_outbox WHERE kind=$1',[kind])).rows.map(r => r.body).join('\n');
 
-it('honors the exact six-hour cutoff over WhatsApp, releases capacity and replays the same decision', async () => {
-  const order = await rt.orders.create(input('delivery'));
-  await pay(order);
+it('honors the exact six-hour cutoff on a website order, releases capacity and replays the same decision', async () => {
+  const order = await website('delivery');
+  await confirmWebsite(order);
   await rt.db.query("INSERT INTO scheduled_chats(phone,context) VALUES($1,'{\"step\":\"cart\"}')",[phone]);
   expect((await schedulingState(rt.db,'2026-11-28')).nightly).toBe(1);
   vi.setSystemTime(cutoff);
-  expect(await cancel(order)).toMatchObject({cancellation:'refund_pending'});
-  expect(await messages('cancellation')).toContain('reembolso');
+  expect(await cancel(order)).toBe('refund_pending');
   expect((await schedulingState(rt.db,'2026-11-28')).nightly).toBe(0);
   expect(await state(order)).toEqual([{status:'cancelled',refund_status:'pending',disposition:'refund_pending',
-    provider:'manual_transfer',payment:'confirmed'}]);
+    provider:'bold',payment:'confirmed'}]);
   expect((await rt.db.query("SELECT status FROM message_outbox WHERE kind='reminder_6h'")).rows).toEqual([{status:'cancelled'}]);
   expect((await rt.db.query("SELECT context->>'step' AS step FROM scheduled_chats")).rows).toEqual([{step:'cart'}]);
   vi.setSystemTime(cutoff+1);
-  expect(await rt.orders.cancel(order.publicId,phone)).toMatchObject({alreadyCancelled:true,disposition:'refund_pending'});
+  expect(await cancel(order)).toBe('refund_pending');
   expect((await rt.db.query('SELECT * FROM scheduled_cancellations')).rows).toHaveLength(1);
 });
 
 it('keeps payment for one replacement inside six hours and rejects a second entitlement', async () => {
-  const order = await rt.orders.create(input('delivery'));
-  await pay(order);
+  const order = await website('delivery');
+  await confirmWebsite(order);
   vi.setSystemTime(cutoff+1);
-  expect(await cancel(order)).toMatchObject({cancellation:'reschedule'});
-  expect(await messages('cancellation')).toContain('reprogramar');
-  expect(await messages('cancellation')).not.toContain('reembolso');
+  expect(await cancel(order)).toBe('reschedule');
   expect(await state(order)).toMatchObject([{status:'cancelled',refund_status:null,disposition:'reschedule',payment:'confirmed'}]);
   await rt.db.query("UPDATE scheduled_cancellations SET disposition='rescheduled' WHERE order_id=$1",[order.orderId]);
   await rt.db.query("UPDATE orders SET status='confirmed',cancelled_at=NULL WHERE id=$1",[order.orderId]);
-  await expect(rt.orders.cancel(order.publicId,phone)).rejects.toMatchObject({status:409});
+  await expect(cancel(order)).rejects.toMatchObject({status:409});
   expect(await state(order)).toMatchObject([{status:'confirmed',disposition:'rescheduled'}]);
 });
 
 it('cancels an unpaid pickup but leaves paid pickup active for staff review', async () => {
-  const unpaid = await rt.orders.create(input('pickup'));
-  const paid = await rt.orders.create(input('pickup'));
-  await pay(paid);
-  expect(await cancel(unpaid)).toMatchObject({cancellation:'cancelled'});
+  const unpaid = await website('pickup');
+  const paid = await website('pickup');
+  await confirmWebsite(paid);
+  expect(await cancel(unpaid)).toBe('cancelled');
   expect(await state(unpaid)).toMatchObject([{status:'cancelled',refund_status:null,disposition:'cancelled'}]);
-  expect(await cancel(paid)).toMatchObject({cancellation:'pickup_review'});
-  expect(await messages('cancellation_requested')).toContain('recogida sigue confirmada');
+  expect(await cancel(paid)).toBe('pickup_review');
   expect(await state(paid)).toMatchObject([{status:'confirmed',refund_status:null,disposition:'pickup_review'}]);
-  expect(await rt.orders.cancel(paid.publicId,phone)).toMatchObject({cancellationPending:true,disposition:'pickup_review'});
+  expect(await cancel(paid)).toBe('pickup_review');
 });
 
 it('refuses expired holds, inaccessible orders and deliveries already in progress', async () => {
-  const order = await rt.orders.create(input('delivery'));
-  await expect(rt.orders.cancel(order.publicId,'+573001234568')).rejects.toMatchObject({status:409});
-  await expect(rt.orders.cancel(order.publicId,phone,new Date(order.expiresAt))).rejects.toMatchObject({status:409});
-  await pay(order);
-  await expect(rt.orders.cancel(order.publicId,phone,new Date(startsAt))).rejects.toMatchObject({status:409});
+  const order = await website('delivery');
+  await expect(rt.orders.cancel(order.publicId,'+573001234568')).rejects.toThrow('No encontré');
+  await expect(cancel(order,DateTime.fromISO(order.expiresAt).toUTC())).rejects.toMatchObject({status:409});
+  await confirmWebsite(order);
+  await expect(cancel(order,DateTime.fromISO(startsAt).toUTC())).rejects.toMatchObject({status:409});
   await rt.db.query("UPDATE scheduled_groups SET state='out'");
-  await expect(rt.orders.cancel(order.publicId,phone)).rejects.toMatchObject({status:409});
+  await expect(cancel(order)).rejects.toMatchObject({status:409});
   await rt.db.query("UPDATE scheduled_groups SET state='planned'");
   for (const status of ['payment_review','fulfilled','expired']) {
     await rt.db.query('UPDATE orders SET status=$1 WHERE id=$2',[status,order.orderId]);
-    await expect(rt.orders.cancel(order.publicId,phone)).rejects.toMatchObject({status:409});
+    await expect(cancel(order)).rejects.toMatchObject({status:409});
   }
   expect((await rt.db.query('SELECT * FROM scheduled_cancellations')).rows).toHaveLength(0);
+});
+
+it('leaves cancellation text in an active WhatsApp draft with the original handler', async () => {
+  const order = await rt.orders.create(input('delivery'));
+  await pay(order);
+  await rt.db.query("INSERT INTO scheduled_chats(phone,context) VALUES($1,'{\"step\":\"method\"}')",[phone]);
+  for (const text of ['CANCELAR', 'CANCELAR ' + order.publicId]) {
+    await rt.conversations.handle(event(text));
+    expect(await state(order)).toMatchObject([{status:'confirmed',disposition:null}]);
+    expect((await rt.db.query("SELECT context->>'step' AS step FROM scheduled_chats")).rows).toEqual([{step:'method'}]);
+  }
+  await rt.conversations.handle(event('CANCELAR PEDIDO NUEVO'));
+  expect((await rt.db.query("SELECT phone FROM scheduled_chats")).rows).toEqual([]);
+  expect(await state(order)).toMatchObject([{status:'confirmed',disposition:null}]);
+  await expect(rt.orders.cancel(order.publicId,phone)).rejects.toThrow('12 horas');
+  await expect(cancel(order)).rejects.toThrow('WhatsApp');
 });
 
 it('preserves the customer and chat, rejects phone-only cancellation and prevents manual collection of Bold holds', async () => {
@@ -133,8 +154,7 @@ it('preserves the customer and chat, rejects phone-only cancellation and prevent
   expect((await rt.db.query('SELECT display_name FROM customers WHERE phone_e164=$1',[phone])).rows).toEqual([{display_name:'Chat'}]);
   expect((await rt.db.query('SELECT state,context_json FROM conversations WHERE phone_e164=$1',[phone])).rows)
     .toEqual([{state:'REVIEWING',context_json:{draft:true}}]);
-  expect(await cancel(order)).toMatchObject({cancellation:'refused'});
-  expect(await messages('cancellation_refused')).toContain('recibo');
+  await expect(rt.orders.cancel(order.publicId,phone)).rejects.toThrow('recibo');
   await expect(pay(order)).rejects.toMatchObject({status:409});
   for (const text of ['Tu pedido está confirmado','CONFIRMADO 102.000']) {
     expect(await applyStaffConfirmation(rt.db,event(text))).toMatchObject({outcome:'needs_review',orderId:order.orderId});

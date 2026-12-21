@@ -3,7 +3,6 @@ import {attachDelivery,posWindows,requestDeliveryCancellation} from '../../admin
 import {exactWindowCapacity} from '../../admin-dashboard/src/exact-window-capacity.mjs';
 import {checkStock} from '../../admin-dashboard/src/order-extras.mjs';
 import {orderingPauseReply} from './ordering-pause.js';
-import {cancelScheduled,cancellationConflict,requireCancellationChannel} from './scheduled-cancellation.js';
 import {PREPAID_DELIVERIES_PER_DAY,prepaidUsedSql} from '../../admin-dashboard/src/prepaid-capacity.mjs';
 import {attachCrabPortions,crabKind} from './crab-portions.js';
 import {wholePieceNote} from '../../admin-dashboard/src/crab-labels.mjs';
@@ -51,9 +50,6 @@ export type CreateOrderInput = {
 export type CreatedOrder={orderId:string;publicId:string;reference:string;total:number;deposit:number;fullPayment:boolean;prepaidDelivery:boolean;paymentAmount:number;expiresAt:string};
 
 export function assertScheduledCart(items: MenuRow[]): void {
-  if (items.some(item => JSON.parse(item.metadata_json).scheduledMenu !== '2026-11-22')) {
-    throw new Error('Elige productos del menú actual.');
-  }
   if (items.some(item => item.sku === 'KC-20261122-king-addon') &&
       !items.some(item => JSON.parse(item.metadata_json).product_type === 'set')) {
     throw new Error('La pata de cangrejo rey de $250.000 es un adicional para un combo. Agrega un combo o elige la pata individual de $252.000.');
@@ -69,7 +65,7 @@ export async function expireHolds(db: DbClient, now: string) {
 export async function loadCartItems(tx: DbClient, cart: CartLine[], scheduled: boolean, channel: 'whatsapp' | 'website' = 'whatsapp') {
   // The chat parser has its own order-size limit. Website lines are whole
   // units and subject to stock and the validated COP total.
-  if (!cart.length || cart.some(({quantity}) => !(quantity > 0) ||
+  if (!cart.length || cart.some(({quantity}) => !Number.isFinite(quantity) || quantity <= 0 ||
       (channel === 'website' ? !Number.isSafeInteger(quantity) : quantity > 100))) throw new Error('Cantidad inválida');
   const ids = [...new Set(cart.map((line) => line.menuItemId))];
   const itemsResult = await tx.query<MenuRow>(`
@@ -79,7 +75,12 @@ export async function loadCartItems(tx: DbClient, cart: CartLine[], scheduled: b
   `, [ids]);
   const items = itemsResult.rows;
   if(ids.some(id=>!items.some(i=>i.id===id||i.slug===id)))throw new Error('Un producto del pedido no existe o está inactivo. Elige un producto del menú actual');
-  if (scheduled) assertScheduledCart(items);
+  if (scheduled && channel === 'website') {
+    if (items.some(item => JSON.parse(item.metadata_json).scheduledMenu !== '2026-11-22')) {
+      throw new Error('Elige productos del menú actual.');
+    }
+    assertScheduledCart(items);
+  }
   else if(!items.some(item=>item.category==='plate'))throw new Error('El pedido necesita al menos un plato activo');
   return items;
 }
@@ -413,26 +414,18 @@ export class OrderService {
 
   async cancel(publicId: string, phone: string, now = new Date()) {
     return this.db.transaction(async tx => {
-      if (this.cfg.SCHEDULED_ORDERING_ENABLED) await tx.query('SELECT id FROM scheduled_order_control WHERE id=1 FOR UPDATE');
       if(this.cfg.POS_RUNTIME_ENABLED)await tx.query('SELECT id FROM dine_in_control WHERE id=1 FOR UPDATE');
       const order = (await tx.query<any>(`SELECT o.id, o.status, o.public_id, w.starts_at,
         EXISTS (SELECT 1 FROM payments p WHERE p.order_id=o.id AND p.status='confirmed') AS paid,
-        EXISTS (SELECT 1 FROM payments p WHERE p.order_id=o.id AND p.provider='bold') AS website,
-        to_jsonb(w)->>'scheduled_kind' AS scheduled_kind
+        EXISTS (SELECT 1 FROM payments p WHERE p.order_id=o.id AND p.provider='bold') AS website
         FROM orders o JOIN customers c ON c.id=o.customer_id JOIN delivery_windows w ON w.id=o.delivery_window_id
         WHERE o.public_id=$1 AND c.phone_e164=$2 FOR UPDATE OF o`, [publicId.toUpperCase(), phone])).rows[0];
-      if (!order) cancellationConflict('No encontré ese pedido para este número de WhatsApp');
-      requireCancellationChannel(order.website, 'whatsapp');
-      if (order.scheduled_kind) {
-        if (!this.cfg.SCHEDULED_ORDERING_ENABLED) cancellationConflict('El equipo debe revisar esta reserva programada.');
-        const disposition = await cancelScheduled(tx, order.id, DateTime.fromJSDate(now), 'whatsapp');
-        return { ...order, disposition, alreadyCancelled: order.status === 'cancelled',
-          cancellationPending: disposition === 'pickup_review', status: disposition === 'pickup_review' ? order.status : 'cancelled' };
-      }
+      if (!order) throw new Error('No encontré ese pedido para este número de WhatsApp');
+      if (order.website) throw Object.assign(new Error('Para gestionar este pedido, abre el recibo de tu compra en la página web.'), {status:409});
       if(this.cfg.POS_RUNTIME_ENABLED){const result=await requestDeliveryCancellation(tx,order,phone);if(result)return result;}
       if (order.status === 'cancelled') return { ...order, alreadyCancelled: true };
-      if (!['awaiting_payment','confirmed','payment_review'].includes(order.status)) cancellationConflict('Este pedido ya no se puede cancelar');
-      if (now.getTime() > new Date(order.starts_at).getTime() - 12 * 3600000) cancellationConflict('El plazo de cancelación cerró 12 horas antes del inicio de tu franja de entrega');
+      if (!['awaiting_payment','confirmed','payment_review'].includes(order.status)) throw new Error('Este pedido ya no se puede cancelar');
+      if (now.getTime() > new Date(order.starts_at).getTime() - 12 * 3600000) throw new Error('El plazo de cancelación cerró 12 horas antes del inicio de tu franja de entrega');
       await tx.query(`UPDATE orders SET status='cancelled', cancelled_at=$2, cancellation_reason='Cancelado por el cliente vía WhatsApp',
         refund_status=CASE WHEN $3 THEN 'pending' ELSE NULL END, updated_at=$2 WHERE id=$1`, [order.id, now.toISOString(), order.paid]);
       await tx.query(`UPDATE message_outbox SET status='cancelled' WHERE order_id=$1 AND status IN ('pending','failed')`, [order.id]);

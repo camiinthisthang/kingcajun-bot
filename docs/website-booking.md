@@ -69,6 +69,8 @@ A review response includes `capacityHeld`. A payment flagged before expiry keeps
 
 ## Cancel or reschedule
 
+These operations apply only to website orders. The existing WhatsApp conversation, cancellation commands and deadlines stay in place. A matching WhatsApp number alone cannot cancel a website purchase.
+
 Send `cancellations` with `customerId`, `bookingId`, the current `revision`, a fresh `operationId` and `requestedAt`. The trusted website backend records this ISO timestamp when it accepts the cancellation. Preserve it across retries. The scheduler uses it for the six-hour cutoff and checks dispatch and order state at processing time. Older clients that omit it use the scheduler's clock. Read the returned disposition.
 
 | Disposition | Handling |
@@ -85,12 +87,12 @@ For a replacement, request `availability` with `customerId`, `bookingId`, curren
 
 A `400` indicates invalid input. `401` and `403` indicate authentication or account errors. `404` means the operation or booking is unavailable to this caller, or the routes are disabled. A `409` requires checking the current receipt, availability or review data. After a timeout or `503`, reconcile and retry with backoff using the original identity. The website must not silently substitute another time.
 
-Run `npm run build` and `npm test -- tests/website-booking.test.ts tests/website-outbox.test.ts tests/scheduled-orders.test.ts tests/scheduled-cancellation.test.ts tests/bank-callbacks.test.ts`. The tests use disposable databases and local transports. Before enabling real orders, verify a hosted test checkout, a verified Bold event, receipt delivery, dashboard reconciliation and cancellations on the restaurant's deployed version.
+Run `npm run build` and `npm test -- tests/website-booking.test.ts tests/website-outbox.test.ts tests/website-kitchen-isolation.test.ts tests/scheduled-orders.test.ts tests/scheduled-cancellation.test.ts tests/bank-callbacks.test.ts`. The tests use disposable databases and local transports. Before enabling real orders, verify a hosted test checkout, a verified Bold event, receipt delivery, dashboard reconciliation and cancellations on the restaurant's deployed version.
 
 ## Restaurant dashboard
 
 Start the scheduled bot before the dashboard so the cancellation records and booking tables are available. Both use the same database.
 
-- In **Cocina**, the first scheduled cutoff opens preparation. A later confirmed booking adds its ticket and ready time once. Acknowledge the updated quantities and check the bags again before packing. The audit retains any displaced batch weights and packing checks.
-- In **Grupos de domicilios**, the route spans the driver's reservation. Each stop shows the customer's actual promised window and map link. A staff pin edit updates the receipt and grouping together. A correction that would split the group or change a route already in progress requires coordination with the team.
+- In **Cocina**, existing WhatsApp kitchen days keep their start and freeze rules. On a mixed day, a paid web ticket arriving after cooking starts appears under **Pedidos web pagados · preparar por separado**. Prepare it separately. The active batch and packing checklist keep their original quantities. Check that web promises fit the kitchen hours before opening orders. On web-only days the first scheduled cutoff opens preparation. Review changes to quantities and packing for later tickets.
+- In **Grupos de domicilios**, the route spans the driver's reservation. Each stop shows the customer's actual promised window and map link. For website orders, a staff pin edit updates the receipt and grouping together. A correction that would split the group or change a route already in progress requires coordination with the team.
 - In **Recogidas**, staff record preparation, the cancellation decision and the reason. **Devoluciones pendientes** records a provider reference after the restaurant returns the funds. The dashboard itself cannot move money.

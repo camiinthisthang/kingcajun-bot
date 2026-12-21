@@ -133,16 +133,6 @@ export class ConversationService {
       await this.db.query('UPDATE whatsapp_chat_controls SET paused_until=$2,updated_at=$2,updated_by=$3 WHERE customer_phone=$1 AND paused_until>$2 AND manual_paused_at IS NULL',
         [message.phone,resumedAt,'customer-menu · '+message.eventId]);
     }
-    // A cancellation with a reference is independent of a scheduled draft,
-    // paused intake or the grand-opening FAQ. Leave CANCELAR EXTRAS and
-    // CANCELAR PEDIDO NUEVO to their existing handlers.
-    const cancellation = this.cfg.SCHEDULED_ORDERING_ENABLED && !message.actionId &&
-      message.text.trim().match(/^cancelar(?:\s+(kc-[a-z0-9]+))?[.!]?$/i);
-    if (cancellation) {
-      if (await isChatPaused(this.db, message.phone)) return {mode:'staff_paused',replied:false};
-      if ((await this.load(message.phone)).state === 'HUMAN_HANDOFF') return {state:'HUMAN_HANDOFF',replied:false};
-      return this.cancelOrder(message.phone, cancellation[1]);
-    }
     const scheduled=await handleScheduledConversation(this.db,this.cfg,this.orders,this.messaging,message,menuAction);
     if(scheduled)return scheduled;
     let session = await this.load(message.phone);
@@ -321,7 +311,15 @@ export class ConversationService {
         return { orderStatus: order.status };
       }
       if (text === 'cancelar' || text.startsWith('cancelar ')) {
-        return await this.cancelOrder(message.phone, message.text.match(/kc-[a-z0-9]+/i)?.[0]);
+        const code = message.text.match(/kc-[a-z0-9]+/i)?.[0];
+        if (!code) {
+          await this.messaging.sendNow(message.phone, this.copy('cancel_help'));
+          return { cancellation: 'reference_needed' };
+        }
+        const cancelled = await this.orders.cancel(code, message.phone);
+        if(cancelled.cancellationPending){await this.messaging.sendNow(message.phone,'Recibimos tu solicitud. La cancelación todavía necesita confirmación de cocina.','cancellation_requested',cancelled.id);return {cancellation:'pending'};}
+        await this.messaging.sendNow(message.phone, this.copy('cancelled',{reference:cancelled.public_id,refund:cancelled.paid?' El reembolso queda pendiente de gestión; este mensaje no confirma que se haya devuelto el dinero.':''}), 'cancellation', cancelled.id);
+        return { cancellation: 'cancelled' };
       }
       if(session.context.orderingOptIn&&session.context.checkoutExtrasPending){
         const extrasText=message.actionId==='kc:extras:no'?'no gracias':/^kc:extras:coke:[12]$/.test(message.actionId??'')?`${message.actionId!.split(':').at(-1)} cocas`:message.text;
@@ -421,42 +419,6 @@ export class ConversationService {
       else await this.messaging.sendNow(message.phone, this.copy('error',{error:error instanceof Error?error.message:'error inesperado'}));
       return { error: true };
     }
-  }
-
-  private async cancelOrder(phone: string, reference?: string) {
-    if (!reference) {
-      const help = this.cfg.SCHEDULED_ORDERING_ENABLED
-        ? 'Para cancelar un pedido de WhatsApp, escribe *CANCELAR KC-XXXXXX* con tu referencia. Si pediste en la web, abre el recibo de tu compra.'
-        : this.copy('cancel_help');
-      await this.messaging.sendNow(phone, help);
-      return { cancellation: 'reference_needed' };
-    }
-
-    let result;
-    try {
-      result = await this.orders.cancel(reference, phone);
-    } catch (error) {
-      if (!(error instanceof Error && 'status' in error && error.status === 409)) throw error;
-      await this.messaging.sendNow(phone, error.message, 'cancellation_refused');
-      return { cancellation: 'refused' };
-    }
-    const { disposition, id, public_id: code } = result;
-    if (disposition === 'reschedule' || disposition === 'pickup_review') {
-      const body = disposition === 'reschedule'
-        ? `Cancelamos la entrega de ${code}. Como faltaban menos de 6 horas, tu pago se conserva para reprogramar una vez, según disponibilidad. Toca «Hablar con alguien» para coordinarlo.`
-        : `Recibimos tu solicitud de cancelación de ${code}. La recogida sigue confirmada mientras el equipo revisa tu solicitud.`;
-      await this.messaging.sendButtonsNow(phone, body, [{id:'kc:human',title:'Hablar con alguien'}],
-        disposition === 'reschedule' ? 'cancellation' : 'cancellation_requested', id);
-      return { cancellation: disposition };
-    }
-    if (result.cancellationPending) {
-      await this.messaging.sendNow(phone, 'Recibimos tu solicitud. La cancelación todavía necesita confirmación de cocina.', 'cancellation_requested', id);
-      return { cancellation: 'pending' };
-    }
-    const refund = disposition === 'refund_pending' || (!disposition && result.paid)
-      ? ' El reembolso queda pendiente de gestión por el equipo.' : '';
-    await this.messaging.sendNow(phone, this.copy('cancelled', {reference:code,refund}), 'cancellation', id);
-    return { cancellation: disposition ?? 'cancelled' };
   }
 
   private async recentHistory(message:InboundMessage) {
@@ -731,7 +693,11 @@ export class ConversationService {
       const order=plan.orderReference?await this.orders.orderByPublicId(plan.orderReference):null;
       if(!order||order.phone_e164!==phone){await this.messaging.sendNow(phone,'Pásame la referencia del pedido que te enviamos (KC-…). Así puedo revisar el pedido de este número.');return {state:session.state};}
       if(plan.intent==='cancel_order'){
-        await this.cancelOrder(phone, order.public_id);
+        try{
+          const cancelled=await this.orders.cancel(order.public_id,phone);
+          if(cancelled.cancellationPending){await this.messaging.sendNow(phone,'Recibimos tu solicitud. La cancelación todavía necesita confirmación de cocina.','cancellation_requested',order.id);return {state:session.state};}
+          await this.messaging.sendNow(phone,this.copy('cancelled',{reference:cancelled.public_id,refund:cancelled.paid?' El equipo debe gestionar el reembolso; todavía no se ha enviado.':''}),'cancellation',order.id);
+        }catch{await this.messaging.sendNow(phone,this.cfg.POS_RUNTIME_ENABLED?'No pude registrar la cancelación. El equipo puede ayudarte a revisar el estado del pedido.':'No pude cancelar ese pedido automáticamente. La cancelación debe hacerse al menos 12 horas antes de la entrega; el equipo puede ayudarte a revisarlo.');}
       }else{
         const labels:Record<string,string>={awaiting_payment:'Pendiente del pago y su verificación por el equipo',confirmed:'Confirmado para preparar',cancelled:'Cancelado',expired:'Reserva vencida',payment_review:'Pago en revisión',fulfilled:'Entregado'};
         await this.messaging.sendNow(phone,this.copy('status',{reference:order.public_id,status:(labels[order.status]??'En revisión')+(order.delivery_coverage?.needsReview?' · entrega pendiente de coordinación por el equipo':''),total:cop(order.total_cop)}),'order_status',order.id);

@@ -1,4 +1,4 @@
-import {lockLocationSchedule, syncScheduledLocation} from './scheduled-location.mjs';
+import {lockLocationSchedule, syncWebsiteLocation, websiteReservation} from './scheduled-location.mjs';
 import {requireValue,KitchenError} from './kitchen-domain.mjs';
 import {coordinatePair,googleMapsUrl,isShortGoogleUrl,pointFromGoogleUrl,validDispatchPoint} from '../public/location-utils.js';
 import {mapEligible} from '../public/operations-view.js';
@@ -59,8 +59,13 @@ export async function saveDispatchLocation(db,publicId,input,actor) {
     }
     requireValue((previous?.revision || null) === input.expectedRevision,'Otra persona cambió la ubicación. Actualiza el pedido para revisar el punto guardado.',409);
     const location = {lat:input.lat,lng:input.lng,label,source:'staff_verified',sourceAddress:order.delivery_address || '',revision:input.mutationId,updatedAt:new Date().toISOString(),updatedBy:actor};
-    const conflict = await syncScheduledLocation(tx, scheduling, order,
-      {point:location, address:location.sourceAddress, staff:true}, new Date(location.updatedAt));
+    const web = await websiteReservation(tx, scheduling, order.id);
+    if (!web) {
+      if(coverage.locationConfirmation?.status==='needs_correction')await tx.query("UPDATE orders SET delivery_coverage=jsonb_set(delivery_coverage,'{locationConfirmation}',$2::jsonb) WHERE id=$1",[order.id,JSON.stringify({status:'awaiting_customer',at:location.updatedAt,pointRevision:location.revision})]);
+      await tx.query("UPDATE orders SET delivery_coverage=jsonb_set(COALESCE(delivery_coverage,'{}'::jsonb),'{dispatchLocation}',$2::jsonb) WHERE id=$1",[order.id,JSON.stringify(location)]);
+      return {publicId,location};
+    }
+    const conflict = await syncWebsiteLocation(tx, web, order, location);
     requireValue(!conflict, conflict, 409);
     const updated = {...coverage, dispatchLocation: location};
     if (previous) {

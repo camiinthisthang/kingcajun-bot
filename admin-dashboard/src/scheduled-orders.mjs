@@ -78,8 +78,29 @@ export function normalizeScheduledArea(value){
  return typeof value==='string'?value.toLocaleLowerCase('es-CO').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,' ').trim():'';
 }
 const occupied=occupiedSql('o','$2');
+// The website reserves the web: checkout namespace, including replacements.
+const locationFields = `(b.kind='delivery' AND b.checkout_key LIKE 'web:%') AS requires_pin, o.delivery_address,
+  o.delivery_coverage->'locationConfirmation'->>'status' AS location_status,
+  o.delivery_coverage->'dispatchLocation' AS saved_pin`;
+function dispatchPoint(row) {
+  if (['needs_correction','awaiting_customer'].includes(row.location_status)) return null;
+  const pin = row.saved_pin;
+  if (pin && (!validPoint(pin) || pin.sourceAddress !== row.delivery_address)) return null;
+  if (row.requires_pin && (!pin || !['confirmed','staff_verified'].includes(row.location_status)
+    || pin.lat !== row.lat || pin.lng !== row.lng)) return null;
+  // WhatsApp staff and reminder corrections historically updated the order
+  // alone. Use that pin for the map and distance checks without rewriting it.
+  if (!row.requires_pin && pin) return pin;
+  return row.delivery_address === row.address && validPoint(row) ? row : null;
+}
 export async function schedulingState(db,date,now=new Date().toISOString()){
- const bookings=(await db.query(`SELECT b.*,o.status FROM scheduled_bookings b JOIN orders o ON o.id=b.order_id WHERE (b.starts_at AT TIME ZONE 'America/Bogota')::date=$1::date AND (b.kind='pickup' OR ${deliverySql('o')}) AND ${occupied}`,[date,now])).rows;
+ const bookings=(await db.query(`SELECT b.*,o.status,${locationFields},
+   CASE WHEN b.address<>o.delivery_address THEN o.delivery_coverage->>'label' END AS corrected_area
+   FROM scheduled_bookings b JOIN orders o ON o.id=b.order_id WHERE (b.starts_at AT TIME ZONE 'America/Bogota')::date=$1::date AND (b.kind='pickup' OR ${deliverySql('o')}) AND ${occupied}`,[date,now])).rows.map(row=>{
+   const point=dispatchPoint(row);
+   const {saved_pin,requires_pin,delivery_address,location_status,...booking}=row;
+   return {...booking,address:delivery_address,lat:point?.lat??null,lng:point?.lng??null};
+ });
  const groups=(await db.query(`SELECT id,service_date,starts_at,${driverEndSql('g')} AS ends_at,driver,area,state,departed_at,returned_at FROM scheduled_groups g WHERE service_date=$1::date ORDER BY starts_at,id`,[date])).rows.map(g=>({...g,points:bookings.filter(b=>b.group_id===g.id)})).filter(g=>g.points.length||g.state==='out');
  // Count ALL delivery orders, including staff/legacy ones. Pickup never consumes a driver or nightly place.
  const nightly=Number((await db.query(`SELECT count(*)::int count FROM orders o JOIN delivery_windows w ON w.id=o.delivery_window_id WHERE (w.starts_at AT TIME ZONE 'America/Bogota')::date=$1::date AND ${deliverySql('o')} AND ${occupied}`,[date,now])).rows[0].count);
@@ -89,7 +110,8 @@ function candidate(state,input,now){
  const start=localTime(input.startsAt),end=start.plus({minutes:policy.driverMinutes}),notice=Math.floor(start.diff(now,'minutes').minutes);
  const area=normalizeScheduledArea(input.area),pinConfirmed=input.pinConfirmed===true&&validPoint(input.point)&&!!area;
  const sameSlot=input.kind==='delivery'?state.groups.filter(g=>+new Date(g.starts_at)===start.toMillis()&&normalizeScheduledArea(g.area)===area):[];
- const group=pinConfirmed?sameSlot.find(g=>g.state==='planned'&&g.points.length<policy.group&&g.points.every(p=>validPoint(p)&&distanceKm(p,input.point)<=policy.nearbyKm)):undefined;
+ const group=pinConfirmed?sameSlot.find(g=>g.state==='planned'&&g.points.length<policy.group&&g.points.every(p=>
+   (!p.corrected_area||normalizeScheduledArea(p.corrected_area)===area)&&validPoint(p)&&distanceKm(p,input.point)<=policy.nearbyKm)):undefined;
  // A distant destination may need its own driver. A full group at this
  // area and minute cannot be bypassed by opening a new one for a fourth order.
  const full=sameSlot.find(g=>g.points.length>=policy.group);
@@ -166,13 +188,7 @@ async function saveScheduledCheckout(tx,prepared,orderId,phone,key,response,repl
  await tx.query('INSERT INTO scheduled_checkouts(key,phone,response) VALUES($1,$2,$3::jsonb)',[key,phone,JSON.stringify(response)]);
  await tx.query('INSERT INTO scheduled_executions(reference,revision,input,before_snapshot,after_snapshot) VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb)',[orderId,decision.revision,JSON.stringify(decision.input),JSON.stringify(decision.before),JSON.stringify(decision.result.snapshot)]);
 }
-const dispatchFields = `b.lat,b.lng, o.delivery_coverage->'locationConfirmation'->>'status' AS location_status,
-    o.delivery_coverage->'dispatchLocation' AS saved_pin, o.delivery_address, b.address`;
-function pinReady(row) {
-  if (!validPoint(row) || ['needs_correction','awaiting_customer'].includes(row.location_status)) return false;
-  if (row.delivery_address !== row.address) return false;
-  return !row.saved_pin || (row.saved_pin.lat === row.lat && row.saved_pin.lng === row.lng);
-}
+const dispatchFields = `b.lat,b.lng,b.address,${locationFields}`;
 
 export async function readScheduledGroups(db,date){
  const now=new Date().toISOString(),{groups,nightly}=await schedulingState(db,date,now);
@@ -182,9 +198,9 @@ export async function readScheduledGroups(db,date){
   (SELECT disposition FROM scheduled_cancellations WHERE order_id=o.id) AS disposition,
   (SELECT json_agg(json_build_object('name',l.item_name_snapshot,'quantity',l.quantity)) FROM order_line_items l WHERE l.order_id=o.id) AS items FROM scheduled_bookings b JOIN orders o ON o.id=b.order_id JOIN customers c ON c.id=o.customer_id WHERE (b.starts_at AT TIME ZONE 'America/Bogota')::date=$1::date AND (b.kind='pickup' OR ${deliverySql('o')}) AND ${occupied}`,[date,now])).rows;
  const orders=rows.map(row=>{
-   const pinConfirmed=pinReady(row);
-   const {saved_pin,address,...order}=row;
-   return {...order,pinConfirmed};
+   const point=dispatchPoint(row);
+   const {saved_pin,address,requires_pin,...order}=row;
+   return {...order,lat:point?.lat??null,lng:point?.lng??null,requiresPin:requires_pin,pinConfirmed:!!point};
  });
  const refunds=await refundsFor(db,date);
  return {date,nightly,limit:policy.night,refunds,pickups:orders.filter(o=>o.kind==='pickup'),groups:groups.map(g=>({...g,orders:orders.filter(o=>o.group_id===g.id)}))};
@@ -198,7 +214,7 @@ export async function transitionScheduledGroup(db,id,action,actor,ready=false){
   const busy=(await tx.query("SELECT id FROM scheduled_groups WHERE driver=$1 AND state='out' AND id<>$2",[g.driver,id])).rowCount>0;
   const now=new Date();
   const orders=(await tx.query(`SELECT o.status,o.total_cop,${dispatchFields},(SELECT COALESCE(sum(p.amount_cop),0) FROM payments p WHERE p.order_id=o.id AND p.status='confirmed') AS paid FROM scheduled_bookings b JOIN orders o ON o.id=b.order_id WHERE b.group_id=$1 AND ${deliverySql('o')} AND ${occupied}`,[id,now.toISOString()])).rows;
-  const fields={status:g.state,driverAvailable:!busy,departureDue:new Date(g.starts_at)<=now,ordersReady:ready===true&&orders.length>0&&orders.every(o=>pinReady(o)&&o.status==='confirmed'&&Number(o.paid)>=o.total_cop)};
+  const fields={status:g.state,driverAvailable:!busy,departureDue:new Date(g.starts_at)<=now,ordersReady:ready===true&&orders.length>0&&orders.every(o=>(!o.requires_pin||dispatchPoint(o))&&o.status==='confirmed'&&Number(o.paid)>=o.total_cop)};
   const before={instances:[{id:actor.id,type:'Person',fields:{name:actor.name??actor.id},holdings:['Dispatcher']},{id:g.id,type:'Trip',fields}],now:now.toISOString()};
   const input={story:action==='dispatch'?'Dispatcher dispatches Trip':'Dispatcher returns Trip',actor:actor.id,object:g.id};
   const result=executeStory(compiled.model,before,input);

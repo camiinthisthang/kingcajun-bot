@@ -12,6 +12,7 @@ import {parseMetaMessages} from '../src/providers/whatsapp.js';
 import {getRun,listRuns} from '../admin-dashboard/src/kitchen-store.mjs';
 import {recordStaffPayment} from '../admin-dashboard/src/staff-payments.mjs';
 import {confirmReminder} from '../admin-dashboard/src/reminder-confirmations.mjs';
+import {saveDispatchLocation} from '../admin-dashboard/src/dispatch-location.mjs';
 const now=new Date('2026-11-24T10:00:00-05:00');
 // Keep the opening-week fixtures and database clock aligned on any test date.
 beforeEach(()=>{
@@ -251,7 +252,7 @@ it('shows three welcome options, sends both menu images and resumes ordering aft
  }finally{await rt.db.close();}
 },30000);
 
-it('keeps a confirmed reminder correction on the same scheduled stop and within all group distances', async () => {
+it('uses a confirmed reminder correction for grouping without changing the original WhatsApp reservation', async () => {
  const rt=await fixture();
  try {
   const original=destination();
@@ -272,5 +273,49 @@ it('keeps a confirmed reminder correction on the same scheduled stop and within 
   expect(row).toMatchObject({...changed.point,delivery_address:changed.address,pinConfirmed:true});
   const saved=dashboard.groups[0].points.find((o:{order_id:string})=>o.order_id===first.orderId);
   expect(saved).toMatchObject({...changed.point,address:changed.address});
+  const stored=await rt.db.query('SELECT address,lat,lng FROM scheduled_bookings WHERE order_id=$1',[first.orderId]);
+  expect(stored.rows).toEqual([{...original.point,address:original.address}]);
  } finally { await rt.db.close(); }
 });
+it('honors WhatsApp staff corrections for distance and dispatch without adding a website pin requirement',async()=>{
+ const rt=await fixture();
+ try {
+  const original=destination(), order=await checkout(rt,original);
+  const point={lat:6.268,lng:-75.595};
+  await saveDispatchLocation(rt.db,order.publicId,{...point,verified:true,expectedAddress:original.address,
+    expectedRevision:null,mutationId:randomUUID()},'staff');
+  await checkout(rt,original);
+  const {groups}=await readScheduledGroups(rt.db,'2026-11-28');
+  expect(groups).toHaveLength(2);
+  const group=groups.find((g:any)=>g.orders[0].public_id===order.publicId);
+  expect(group.orders[0]).toMatchObject({...point,requiresPin:false,pinConfirmed:true});
+  await rt.db.query(`UPDATE orders SET status='confirmed',delivery_coverage=jsonb_set(delivery_coverage,
+    '{locationConfirmation}','{"status":"needs_correction"}'::jsonb) WHERE id=$1`,[order.orderId]);
+  await rt.db.query("UPDATE payments SET status='confirmed' WHERE order_id=$1",[order.orderId]);
+  await rt.db.query("UPDATE scheduled_groups SET starts_at=now()-interval '1 minute' WHERE id=$1",[group.id]);
+  const {groups:updated}=await readScheduledGroups(rt.db,'2026-11-28');
+  expect(updated.find((g:any)=>g.id===group.id).orders[0]).toMatchObject({requiresPin:false,pinConfirmed:false});
+  const actor={id:'admin:test',roles:['Dispatcher']};
+  expect((await transitionScheduledGroup(rt.db,group.id,'dispatch',actor,true)).state).toBe('out');
+ } finally { await rt.db.close(); }
+},30000);
+it('blocks dispatch of a paid website order when the confirmed location is missing',async()=>{
+ const rt=await fixture();
+ try {
+  const scheduled=destination();
+  const item=rt.orders.menu().find(i=>i.sku==='KC-20261122-personal-shrimp')!;
+  const order=await rt.db.transaction(tx=>rt.orders.createWebsite(tx,{
+    phone:'+573001234567',idempotencyKey:'web:'+randomUUID(),scheduled,deliveryAddress:scheduled.address,
+    cart:[{menuItemId:item.id,quantity:1,customization:{spice:'Suave'}}],fulfillmentType:'delivery',
+    windowId:'scheduled',expectedTotalCop:102000,expectedMenuVersion:rt.orders.menuVersion(),
+    deliveryCoverage:{method:'delivery',status:'inside',needsReview:false,preference:null,policyVersion:'test',label:scheduled.area}
+  }));
+  await rt.db.query("UPDATE orders SET status='confirmed' WHERE id=$1",[order.orderId]);
+  await rt.db.query("UPDATE payments SET status='confirmed' WHERE order_id=$1",[order.orderId]);
+  const {groups:[group]}=await readScheduledGroups(rt.db,'2026-11-28');
+  expect(group.orders[0]).toMatchObject({requiresPin:true,pinConfirmed:false});
+  await rt.db.query("UPDATE scheduled_groups SET starts_at=now()-interval '1 minute' WHERE id=$1",[group.id]);
+  const actor={id:'admin:test',roles:['Dispatcher']};
+  await expect(transitionScheduledGroup(rt.db,group.id,'dispatch',actor,true)).rejects.toThrow('ubicación');
+ } finally { await rt.db.close(); }
+},30000);

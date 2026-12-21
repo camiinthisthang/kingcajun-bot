@@ -64,7 +64,7 @@ function deliveryCard(group) {
   if (group.state !== 'returned') {
     const dispatch = group.state === 'planned';
     const button = element('button',dispatch ? 'Pedidos listos: despachar' : 'Conductor regresó');
-    button.disabled = dispatch && group.orders.some(o => !o.pinConfirmed);
+    button.disabled = dispatch && group.orders.some(o => o.requiresPin && !o.pinConfirmed);
     button.onclick = async () => {
       button.disabled = true;
       try {

@@ -3,7 +3,6 @@ import type { DateTime } from 'luxon';
 import type { DbClient } from '../db/index.js';
 
 export type CancellationDisposition = 'cancelled' | 'refund_pending' | 'reschedule' | 'pickup_review';
-type Channel = 'whatsapp' | 'website';
 type Booking = {
   status: string;
   created_at: string;
@@ -18,23 +17,14 @@ type Booking = {
   disposition: CancellationDisposition | 'rescheduled' | null;
 };
 
-export function cancellationConflict(message: string): never {
+function cancellationConflict(message: string): never {
   throw Object.assign(new Error(message), {status:409});
-}
-
-export function requireCancellationChannel(website: boolean, channel: Channel): void {
-  if (website && channel === 'whatsapp') {
-    cancellationConflict('Para gestionar este pedido, abre el recibo de tu compra en la página web.');
-  }
-  if (!website && channel === 'website') {
-    cancellationConflict('Este pedido se gestiona por WhatsApp.');
-  }
 }
 
 // The caller verifies ownership and locks scheduled_order_control before any
 // order rows. Dispatch and replacement take that same lock.
-export async function cancelScheduled(
-  tx: DbClient, orderId: string, now: DateTime, channel: Channel, requestedAt: DateTime = now
+export async function cancelWebsiteBooking(
+  tx: DbClient, orderId: string, now: DateTime, requestedAt: DateTime
 ): Promise<CancellationDisposition> {
   const booking = (await tx.query<Booking>(`
     SELECT o.status, o.created_at, o.payment_expires_at, o.refund_status, o.total_cop, b.kind, b.starts_at,
@@ -48,7 +38,7 @@ export async function cancelScheduled(
     WHERE o.id=$1 FOR UPDATE OF o
   `, [orderId])).rows[0];
   if (!booking) cancellationConflict('No encontré esta reserva.');
-  requireCancellationChannel(booking.website, channel);
+  if (!booking.website) cancellationConflict('Este pedido se gestiona por WhatsApp.');
 
   if (booking.disposition === 'rescheduled') {
     cancellationConflict('Este pedido ya se reprogramó. El equipo puede ayudarte a revisar tu caso.');
@@ -77,7 +67,7 @@ export async function cancelScheduled(
 
   // Only the refund cutoff uses the time accepted by the website. Dispatch,
   // elapsed windows and updates above still use the scheduler's current state.
-  if (channel === 'website' && (!requestedAt.isValid || requestedAt > now || requestedAt.toMillis() < Date.parse(booking.created_at))) {
+  if (!requestedAt.isValid || requestedAt > now || requestedAt.toMillis() < Date.parse(booking.created_at)) {
     cancellationConflict('No pudimos validar la fecha de la solicitud.');
   }
   const notice = Date.parse(booking.starts_at) - requestedAt.toMillis();
@@ -90,7 +80,7 @@ export async function cancelScheduled(
   // Paid pickups remain confirmed until staff resolves the request.
   if (disposition === 'pickup_review') return disposition;
 
-  const reason = channel === 'website' ? 'Cancelado por el cliente en la web' : 'Cancelado por el cliente vía WhatsApp';
+  const reason = 'Cancelado por el cliente en la web';
   await tx.query(`UPDATE orders SET status='cancelled', cancelled_at=$2, updated_at=$2,
       cancellation_reason=$3, refund_status=$4 WHERE id=$1`,
     [orderId, at, reason, disposition === 'refund_pending' ? 'pending' : null]);

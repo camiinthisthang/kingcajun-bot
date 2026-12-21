@@ -239,3 +239,93 @@ it('ignores an old delivery failure after a replacement changed the promised win
     expect(await receipt()).toHaveProperty('status','sent');
   }finally{await db.close();}
 });
+
+it('keeps a full chat batch available when website confirmations are backlogged',async()=>{
+  const {db,reminders}=await fixture();
+  try{
+    await db.query(`INSERT INTO message_outbox(id,customer_id,order_id,kind,body,due_at,created_at)
+      SELECT gen_random_uuid(),customer_id,order_id,kind,body,due_at,created_at
+      FROM message_outbox CROSS JOIN generate_series(1,19) WHERE kind='order_confirmation'`);
+    await db.query(`INSERT INTO message_outbox(id,customer_id,order_id,kind,body,due_at,created_at)
+      SELECT gen_random_uuid(),customer_id,id,'deposit_confirmation','chat',$1,$1
+      FROM orders CROSS JOIN generate_series(1,20)`,[nextPoll.toISOString()]);
+    expect(await reminders.runDue(nextPoll)).toEqual({sent:20});
+    expect((await db.query("SELECT id FROM message_outbox WHERE kind='deposit_confirmation' AND status='sent'")).rowCount).toBe(20);
+    expect((await db.query("SELECT id FROM message_outbox WHERE kind='order_confirmation' AND status='pending' AND due_at>$1",[nextPoll.toISOString()])).rowCount).toBe(20);
+  }finally{await db.close();}
+});
+
+it('continues WhatsApp reminders during a stalled website poll and recovers after it fails',async()=>{
+  const {db,reminders,receipt}=await fixture('order_progress');
+  let resume!:()=>void, entered!:()=>void;
+  const paused=new Promise<void>(resolve=>{entered=resolve;});
+  const release=new Promise<void>(resolve=>{resume=resolve;});
+  try{
+    const query=db.query.bind(db);
+    const spy=vi.spyOn(db,'query').mockImplementation(async(sql,params)=>{
+      if(sql.includes('COALESCE(m.website_dispatched_at,m.website_claimed_at')){
+        entered();
+        await release;
+        throw Error('website recovery unavailable');
+      }
+      return query(sql,params);
+    });
+    const chat=vi.spyOn(reminders,'runChatDue');
+    const first=reminders.runDue(now);
+    await paused;
+    await chat.mock.results[0]!.value;
+    await db.query("UPDATE message_outbox SET due_at=$1 WHERE kind='reminder_6h'",[nextPoll.toISOString()]);
+    expect(await reminders.runDue(nextPoll)).toEqual({sent:1});
+    expect((await db.query("SELECT status FROM message_outbox WHERE kind='reminder_6h'")).rows).toEqual([{status:'sent'}]);
+    resume();
+    expect(await first).toEqual({sent:0});
+    expect(await receipt()).toMatchObject({status:'pending',attempts:0});
+    spy.mockRestore();
+    expect(await reminders.runDue(nextPoll)).toEqual({sent:1});
+    expect(await receipt()).toHaveProperty('status','sent');
+  }finally{resume();await db.close();}
+});
+
+it('leaves expiry of unrelated chat orders to the existing order service',async()=>{
+  const {db,reminders,order}=await fixture();
+  try{
+    await db.query(`INSERT INTO orders(id,public_id,customer_id,delivery_window_id,fulfillment_type,delivery_address,
+        status,subtotal_cop,total_cop,payment_reference,payment_expires_at,created_at,updated_at)
+      SELECT gen_random_uuid(),'KC-CHAT',customer_id,delivery_window_id,fulfillment_type,delivery_address,
+        'awaiting_payment',subtotal_cop,total_cop,'chat-hold',$1,created_at,updated_at FROM orders WHERE id=$2`,
+      [now.toISOString(),order.orderId]);
+    await reminders.runDue(nextPoll);
+    expect((await db.query("SELECT status FROM orders WHERE public_id='KC-CHAT'")).rows).toEqual([{status:'awaiting_payment'}]);
+  }finally{await db.close();}
+});
+
+it('processes incoming chat and ordinary delivery reports before requesting a failed website status again',async()=>{
+  const rt=await fixture('order_progress','360dialog');
+  const {cfg,db,reminders,receipt}=rt;
+  const server=createApp(cfg,rt).listen(0,'127.0.0.1');
+  try{
+    await once(server,'listening');
+    await reminders.runDue(now);
+    const event=statusEvent(callback());
+    const query=db.query.bind(db);
+    const spy=vi.spyOn(db,'query').mockImplementation(async(sql,params)=>{
+      if(sql.includes('m.website_attempt=$1::uuid'))throw Error('status unavailable');
+      return query(sql,params);
+    });
+    const body=JSON.stringify({entry:[{changes:[{field:'messages',value:{
+      metadata:{phone_number_id:'test'},statuses:[event,statusEvent(undefined,'delivered','chat-id')],
+      messages:[{id:'inbound-chat',from:phone.slice(1),type:'text',text:{body:'hola'}}]
+    }}]}]});
+    const post=()=>localFetch('http://127.0.0.1:'+(server.address() as AddressInfo).port+'/webhooks/whatsapp',{
+      method:'POST',headers:{'content-type':'application/json','x-webhook-secret':cfg.D360_WEBHOOK_SECRET},body
+    });
+    expect((await post()).status).toBe(503);
+    expect((await db.query("SELECT 1 FROM whatsapp_delivery_receipts WHERE provider_message_id='chat-id'")).rowCount).toBe(1);
+    const inbound=()=>db.query("SELECT 1 FROM webhook_events WHERE provider='whatsapp' AND provider_event_id='inbound-chat'");
+    expect((await inbound()).rowCount).toBe(1);
+    spy.mockRestore();
+    expect((await post()).status).toBe(200);
+    expect(await receipt()).toHaveProperty('delivery_confirmed_at',now.toISOString());
+    expect((await inbound()).rowCount).toBe(1);
+  }finally{server.close();await db.close();}
+});

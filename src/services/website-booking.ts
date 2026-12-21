@@ -11,7 +11,7 @@ import type { DbClient } from '../db/index.js';
 import type { Runtime } from '../runtime.js';
 import { coverageSnapshot } from './delivery-coverage.js';
 import { loadCartItems, type CreateOrderInput } from './orders.js';
-import { cancelScheduled } from './scheduled-cancellation.js';
+import { cancelWebsiteBooking } from './scheduled-cancellation.js';
 import { availability, type Cancellation, type Commitment, type Destination, type Selection } from './website-input.js';
 import { hash, receipt, refuse } from './website-store.js';
 
@@ -151,6 +151,6 @@ export async function reserve(tx: DbClient, runtime: Runtime, commitment: Commit
 export async function cancel(tx: DbClient, input: Cancellation, now: DateTime<true>) {
   await receipt(tx, input, now, true);
   const requestedAt = input.requestedAt ? DateTime.fromISO(input.requestedAt, { zone: 'utc' }) : now;
-  await cancelScheduled(tx, input.bookingId, now, 'website', requestedAt);
+  await cancelWebsiteBooking(tx, input.bookingId, now, requestedAt);
   return receipt(tx, { customerId: input.customerId, bookingId: input.bookingId }, now);
 }

@@ -7,7 +7,7 @@ import { canUseBot } from '../lib/bot-access.js';
 
 type PaymentResult =
   | { duplicate: true }
-  | { duplicate: false; confirmed?: true; failed?: true; mismatch?: true; late?: true; cancelled?: true; order: any };
+  | { duplicate: false; confirmed?: true; failed?: true; mismatch?: true; late?: true; order: any };
 
 export class PaymentNotificationService {
   constructor(private readonly cfg: Config, private readonly messaging: MessagingService) {}
@@ -16,17 +16,14 @@ export class PaymentNotificationService {
     if (this.cfg.BOT_MODE === 'standby' || result.duplicate || !('order' in result)) return { customerSent: false, staffSent: 0 };
 
     const order = result.order;
-    // Website receipts are already queued in the payment transaction.
     if (order.provider === 'bold') return { customerSent: false, staffSent: 0 };
     const status = result.confirmed
       ? 'CONFIRMADO'
-      : result.cancelled
-        ? 'PEDIDO CANCELADO / REVISAR PAGO'
-        : result.mismatch
-          ? 'MONTO DIFERENTE'
-          : result.late
-            ? 'PAGO TARDÍO / REVISAR'
-            : 'FALLIDO';
+      : result.mismatch
+        ? 'MONTO DIFERENTE'
+        : result.late
+          ? 'PAGO TARDÍO / REVISAR'
+          : 'FALLIDO';
     const staffBody = result.confirmed
       ? `💰 *Pago confirmado*
 

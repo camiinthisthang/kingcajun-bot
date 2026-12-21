@@ -88,37 +88,42 @@ export async function scheduleRun(db, input) {
 // Call inside the run transaction. Locks source orders so cancellation cannot race
 // the final pre-cook check or an individual packing check.
 export async function reconcile(tx, run, now = new Date()) {
-  const windows = (await tx.query(`SELECT id::text,starts_at,ends_at,order_opens_at,order_cutoff_at,capacity,status,
-      to_jsonb(w)->>'scheduled_kind' AS scheduled_kind FROM delivery_windows w
+  const windows = (await tx.query(`SELECT id::text,starts_at,ends_at,order_opens_at,order_cutoff_at,capacity,status FROM delivery_windows
     WHERE (starts_at AT TIME ZONE 'America/Bogota')::date=$1 ORDER BY starts_at FOR UPDATE`, [run.date])).rows;
   if (!windows.length) return;
   run.source = 'whatsapp';
-  run.opensAt = windows.every(w => w.order_opens_at) ? new Date(Math.min(...windows.map(w=>+new Date(w.order_opens_at)))).toISOString() : null;
   run.capacity = (await tx.query('SELECT capacity FROM delivery_date_limits WHERE delivery_date=$1',[run.date])).rows[0]?.capacity ?? windows.reduce((s,w) => s+w.capacity,0);
-  run.cutoff = new Date(Math.max(...windows.map(w => +new Date(w.order_cutoff_at)))).toISOString();
-  run.freezeAfter = new Date(Math.max(+new Date(run.cutoff), ...windows.map(w => +new Date(w.starts_at)-12*3600000))).toISOString();
-  // Individual bookings each have a cutoff. Waiting for the last one can
-  // leave the first paid order without kitchen access until after its promise.
-  const scheduled = windows.filter(w => w.scheduled_kind);
-  if (scheduled.length) run.freezeAfter = new Date(Math.min(...scheduled.map(w => +new Date(w.order_cutoff_at)))).toISOString();
   run.deliveryWindows = windows;
   const rows = (await tx.query(`SELECT o.*,c.display_name,c.phone_e164,
+    EXISTS (SELECT 1 FROM payments p WHERE p.order_id=o.id AND p.provider='bold') AS website,
     (SELECT coalesce(json_agg(json_build_object('count',li.customization_json->>'wholePieceCount','snapshot',li.kitchen_snapshot_json)), '[]'::json)
       FROM order_line_items li WHERE li.order_id=o.id AND li.customization_json->>'wholePiece'='pata_entera'
       AND li.kitchen_snapshot_json->'product'->>'name' ILIKE '%cangrejo rey%') AS king_whole_pieces, EXISTS (SELECT 1 FROM payments p WHERE p.order_id=o.id AND p.status='confirmed') AS paid, EXISTS (SELECT 1 FROM payments p WHERE p.order_id=o.id AND p.provider='cash_on_delivery') AS cash_on_delivery FROM orders o JOIN customers c ON c.id=o.customer_id
     WHERE o.delivery_window_id=ANY($1::uuid[]) AND COALESCE((o.delivery_coverage->>'posWorkflow')::boolean,FALSE)=FALSE ORDER BY o.created_at,o.id FOR UPDATE OF o`, [windows.map(w => w.id)])).rows;
+  // Website checkouts get their own windows. They must neither advance nor
+  // delay the existing kitchen cutoff on a shared day.
+  const webWindows = new Set(rows.filter(o => o.website).map(o => o.delivery_window_id));
+  for (const o of rows) if (!o.website) webWindows.delete(o.delivery_window_id);
+  const existing = windows.filter(w => !webWindows.has(w.id));
+  const websiteOnly = !existing.length && run.orders.every(o => webWindows.has(o.deliveryWindowId));
+  const schedule = existing.length ? existing : windows;
+  run.opensAt = schedule.every(w => w.order_opens_at) ? new Date(Math.min(...schedule.map(w=>+new Date(w.order_opens_at)))).toISOString() : null;
+  run.cutoff = new Date(Math.max(...schedule.map(w => +new Date(w.order_cutoff_at)))).toISOString();
+  run.freezeAfter = websiteOnly
+    ? new Date(Math.min(...schedule.map(w => +new Date(w.order_cutoff_at)))).toISOString()
+    : new Date(Math.max(+new Date(run.cutoff), ...schedule.map(w => +new Date(w.starts_at)-12*3600000))).toISOString();
   run.packingRoutes = await packingRoutePlan(run.date,run.dispatchOverride);
   // Explicit owner-requested previews remain separate from confirmed recipes.
   run.pendingKitchenOrders = rows.filter(o => ['awaiting_payment','payment_review'].includes(o.status) && o.delivery_coverage?.kitchenPreview?.enabled).map(o => ({id:o.id,reference:o.public_id,customer:o.display_name,deliveryWindowId:o.delivery_window_id,address:o.delivery_address,totalCop:o.total_cop,summary:o.delivery_coverage.kitchenPreview.summary,selectionPending:!!o.delivery_coverage.kitchenPreview.selectionPending}));
-  const issues = [], priorIssues = run.sync?.issues || [];
+  const issues = [], separatePrep = [], priorIssues = run.sync?.issues || [];
   const ready = o => ['confirmed','fulfilled'].includes(o.status) && !o.delivery_coverage?.needsReview && (o.paid || o.cash_on_delivery);
   let changedAfterFreeze = false;
   for (const o of rows) {
     const saved = run.orders.find(x => x.sourceOrderId === o.id);
     const active = ready(o);
     if (o.delivery_coverage?.needsReview && !['cancelled','expired','fulfilled'].includes(o.status)) issues.push({reference:o.public_id,reason:'Entrega por coordinar: '+o.delivery_coverage.label+'. Revisa la cobertura/modalidad con el cliente antes de despachar.'});
-    const window = windows.find(w => w.id === o.delivery_window_id);
-    if (saved && window?.scheduled_kind) saved.readyAt = window.starts_at;
+    const readyAt = o.website && windows.find(w => w.id === o.delivery_window_id)?.starts_at;
+    if (saved && readyAt) saved.readyAt = readyAt;
     if (saved) {saved.kingCrabWholePieces=o.king_whole_pieces;saved.customerPhone=o.phone_e164; if (/\p{L}/u.test(o.display_name || '')) saved.customer=o.display_name; saved.fulfillmentType=o.fulfillment_type;saved.deliveryCoverage=o.delivery_coverage;saved.deliveryAddress=o.delivery_address;}
     if (['confirmed','fulfilled'].includes(o.status) && !o.paid && !o.cash_on_delivery) issues.push({reference:o.public_id,reason:'Estado confirmado sin un pago confirmado. Revisa el pago antes de cocinar.'});
     // Earlier versions imported COD requests before pickup/delivery was agreed.
@@ -139,7 +144,9 @@ export async function reconcile(tx, run, now = new Date()) {
       continue;
     }
     if (!active) continue;
-    if (run.phase !== 'planning' && !window?.scheduled_kind) { issues.push({reference:o.public_id,reason:'Confirmación nueva después de iniciar cocina. Requiere revisión de la jornada.'}); continue; }
+    const frozen = run.phase !== 'planning' && !websiteOnly;
+    if (frozen && !o.website) { issues.push({reference:o.public_id,reason:'Confirmación nueva después de iniciar cocina. Requiere revisión de la jornada.'}); continue; }
+    if (frozen && o.status === 'fulfilled') continue;
     try {
       requireValue(!run.orders.some(x => x.reference === o.public_id), 'La referencia ya fue registrada manualmente. Revisa el duplicado antes de cocinar.');
       const lines = (await tx.query(`SELECT kitchen_snapshot_json AS snapshot,quantity,unit_price_cop,line_total_cop FROM order_line_items WHERE order_id=$1 ORDER BY id`,[o.id])).rows;
@@ -160,10 +167,16 @@ export async function reconcile(tx, run, now = new Date()) {
       }
       const c = validateCatalog({products,ingredients});
       const order = quoteOrder(c,{reference:o.public_id,customer:o.display_name || o.phone_e164,notes:o.notes || '',lines:inputs,agreedTotalCop:o.subtotal_cop});
+      // Late website tickets stay outside the measured and packed batch.
+      if (frozen) {
+        separatePrep.push({reference:o.public_id, readyAt, totalCop:o.total_cop,
+          lines:lines.map(({snapshot, quantity}) => ({name:snapshot.product.name, quantity:Number(quantity), heat:snapshot.heat ?? null}))});
+        continue;
+      }
       // Preserve per-sale ingredient definitions without silently mixing revisions.
       for (const i of c.ingredients) { const old=run.ingredients.find(x=>x.id===i.id); requireValue(!old || isDeepStrictEqual(old,i),'La definición del ingrediente cambió entre pedidos. Revisa antes de cocinar.'); }
       for (const i of c.ingredients) if (!run.ingredients.some(x=>x.id===i.id)) run.ingredients.push(i);
-      run.orders.push({...order,...(window?.scheduled_kind ? {readyAt:window.starts_at} : {}),kingCrabWholePieces:o.king_whole_pieces,customerPhone:o.phone_e164,id:o.id,sourceOrderId:o.id,number:Math.max(0,...run.orders.map(x=>x.number))+1,createdAt:o.created_at,cancelled:false,deliveryAddress:o.delivery_address,deliveryCoverage:o.delivery_coverage,fulfillmentType:o.fulfillment_type,deliveryWindowId:o.delivery_window_id});
+      run.orders.push({...order,...(readyAt ? {readyAt} : {}),kingCrabWholePieces:o.king_whole_pieces,customerPhone:o.phone_e164,id:o.id,sourceOrderId:o.id,number:Math.max(0,...run.orders.map(x=>x.number))+1,createdAt:o.created_at,cancelled:false,deliveryAddress:o.delivery_address,deliveryCoverage:o.delivery_coverage,fulfillmentType:o.fulfillment_type,deliveryWindowId:o.delivery_window_id});
       if (run.phase !== 'planning') changedAfterFreeze = true;
       run.audit.push({type:'sourceAdded',orderId:o.id,reason:`${o.public_id} · confirmado`,at:now.toISOString()});
     } catch (error) { issues.push({reference:o.public_id,reason:error.message}); }
@@ -175,7 +188,8 @@ export async function reconcile(tx, run, now = new Date()) {
   if (missing.length) {
     const moved = (await tx.query(`SELECT id, delivery_coverage->>'replacedWindowId' AS old_window
       FROM orders WHERE id=ANY($1::uuid[]) AND delivery_coverage ? 'replacedWindowId'
-      AND delivery_window_id::text<>delivery_coverage->>'replacedWindowId'`,
+      AND delivery_window_id::text<>delivery_coverage->>'replacedWindowId'
+      AND EXISTS (SELECT 1 FROM payments p WHERE p.order_id=orders.id AND p.provider='bold')`,
       [missing.map(saved => saved.sourceOrderId)])).rows;
     for (const saved of missing) {
       if (moved.some(row => row.id === saved.sourceOrderId && row.old_window === saved.deliveryWindowId)) {
@@ -193,14 +207,16 @@ export async function reconcile(tx, run, now = new Date()) {
     // Keep measured batches that still cover all portions. A short batch
     // cannot be allocated to the new bags until staff updates its weights.
     const previousPrep = {};
-    for (const item of totalsFor(run)) {
+    if (websiteOnly) for (const item of totalsFor(run)) {
       const batch = run.prep[item.id];
       if (batch && batch.raw < item.quantity) {
         previousPrep[item.id] = batch;
         delete run.prep[item.id];
       }
     }
-    run.audit.push({type:'sourceReview',reason:'Cambió la jornada. Revisa cantidades, lotes pendientes y etiquetas antes de empacar.',previousPrep,previousPacked:structuredClone(run.packed),at:now.toISOString()});
+    const reason = websiteOnly ? 'Cambió la jornada. Revisa cantidades, lotes pendientes y etiquetas antes de empacar.'
+      : 'Cambio posterior al cierre: se invalidaron las comprobaciones de bolsas. Revisa sobrantes y etiquetas.';
+    run.audit.push({type:'sourceReview',reason,...(websiteOnly ? {previousPrep} : {}),previousPacked:structuredClone(run.packed),at:now.toISOString()});
     run.packed = {}; run.needsSourceReview = true;
     if (run.phase === 'complete') run.phase = 'cooking';
   }
@@ -210,5 +226,7 @@ export async function reconcile(tx, run, now = new Date()) {
     refundPending:rows.filter(o=>o.refund_status==='pending').map(o=>o.public_id), issues };
   if (!isDeepStrictEqual(priorIssues,issues)) run.audit.push({type:'sourceIssues',reason:issues.length ? `${issues.length} pedidos requieren revisión` : 'Sin incidencias de sincronización',at:now.toISOString()});
   // Timestamp is response metadata; unchanged checks don't invalidate open forms.
+  if (separatePrep.length) summary.separatePrep = separatePrep;
   run.sync = summary;
+  return {websiteOnly};
 }
