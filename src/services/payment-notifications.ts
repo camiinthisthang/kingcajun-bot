@@ -16,6 +16,7 @@ export class PaymentNotificationService {
     if (this.cfg.BOT_MODE === 'standby' || result.duplicate || !('order' in result)) return { customerSent: false, staffSent: 0 };
 
     const order = result.order;
+    if (order.provider === 'bold') return { customerSent: false, staffSent: 0 };
     const status = result.confirmed
       ? 'CONFIRMADO'
       : result.mismatch

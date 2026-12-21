@@ -1,3 +1,5 @@
+import {recordWebsiteReceiptStatus} from './services/website-receipts.js';
+import { registerWebsiteRoutes } from './website-routes.js';
 import {responseImages} from './services/restaurant-information.js';
 import {applyStaffConfirmation,isStaffOrderConfirmation,isStaffResumeCommand} from '../admin-dashboard/src/staff-confirmations.mjs';
 import {staffDraftCreator} from './services/staff-orders.js';
@@ -43,6 +45,8 @@ export function createApp(cfg: Config, runtime: Runtime, liveTest?: Runtime) {
     if (safeEqual(String(req.header('x-internal-api-key') ?? ''), cfg.INTERNAL_API_KEY)) return next();
     return res.status(401).json({ error: 'unauthorized' });
   };
+
+  registerWebsiteRoutes(app, cfg, runtime, safeEqual);
 
   app.get('/health', async (_req, res) => {
     try {
@@ -126,10 +130,14 @@ export function createApp(cfg: Config, runtime: Runtime, liveTest?: Runtime) {
       }
     }
     try {
+      const websiteStatuses: unknown[] = [];
       for(const entry of Array.isArray(req.body?.entry)?req.body.entry:[])for(const change of Array.isArray(entry?.changes)?entry.changes:[]){
         if(change?.field!=='messages'||!Array.isArray(change?.value?.statuses))continue;
         if(cfg.WHATSAPP_PHONE_NUMBER_ID&&change.value?.metadata?.phone_number_id!==cfg.WHATSAPP_PHONE_NUMBER_ID)continue;
         for(const status of change.value.statuses){
+          if(cfg.SCHEDULED_ORDERING_ENABLED && cfg.WHATSAPP_PROVIDER!=='demo' && cfg.WHATSAPP_PHONE_NUMBER_ID){
+            websiteStatuses.push(status);
+          }
           await recordOpeningDeliveryStatus(runtime.db,status);
           if(['delivered','read'].includes(status?.status)&&typeof status.id==='string'&&/^\d+$/.test(String(status.timestamp))){
             const at=new Date(Number(status.timestamp)*1000);
@@ -146,11 +154,22 @@ export function createApp(cfg: Config, runtime: Runtime, liveTest?: Runtime) {
           // behind it. Confirmation/resume still serialize with order mutations.
           const result=isStaffOrderConfirmation(echo.text)||isStaffResumeCommand(echo.text)
             ? await runtime.conversations.serialize(echo.phone,apply) : await apply();
-          if(result.outcome==='applied')await runtime.reminders.runDue();
+          if(result.outcome==='applied')await runtime.reminders.runChatDue();
         }
       }
       // Do not acknowledge prelaunch messages before they are durably processed.
       for (const message of messages) await (isLiveTest(message.phone)?liveTest!:runtime).conversations.handle(message);
+      // Finish chat processing before reconciling website receipts. A failed
+      // receipt still needs redelivery, even when it shares a batch with chat.
+      let pending = false;
+      for (const status of websiteStatuses) {
+        try { await recordWebsiteReceiptStatus(runtime.db,status); }
+        catch { pending = true; }
+      }
+      if (pending) {
+        console.error('Website receipt status pending redelivery');
+        return res.sendStatus(503);
+      }
       return res.sendStatus(200);
     } catch (error) {
       console.error('WhatsApp webhook processing failed', error);

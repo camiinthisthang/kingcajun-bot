@@ -1,3 +1,4 @@
+import {lockLocationSchedule} from './scheduled-location.mjs';
 import {confirmReminderLocation} from './location-confirmation.mjs';
 import {randomUUID} from 'node:crypto';
 export const reminderHours=[24,6];
@@ -51,12 +52,13 @@ export async function confirmReminder(db,{phone,text,replyToMessageId=undefined}
   if(rows.length>1)return 'Tienes varios recordatorios. Responde a cada mensaje con el texto CONFIRMO y la referencia y hora que aparecen allí.';
   // Every path locks the order before its reminder, including the expiry worker.
   const candidate=rows[0];
+  const scheduling=await lockLocationSchedule(tx);
   const order=(await tx.query('SELECT status FROM orders WHERE id=$1 FOR UPDATE',[candidate.order_id])).rows[0];
   const fresh=(await tx.query('SELECT * FROM message_outbox WHERE id=$1 FOR UPDATE',[candidate.id])).rows[0];
   const row={...candidate,...fresh,order_status:order.status};
   if(row.order_status!=='confirmed')return `El pedido ${row.public_id} ya no está activo. Contacta al equipo; esta respuesta no lo reactiva.`;
   if(+new Date(row.starts_at)<=+now)return `El plazo de este recordatorio para ${row.public_id} terminó. Contacta al equipo; no puedo reactivarlo con esta respuesta.`;
-  const location=await confirmReminderLocation(tx,row,now);
+  const location=await confirmReminderLocation(tx,row,now,scheduling);
   if(location?.error)return location.error;
   if(row.confirmation_received_at)return `${location?.confirmed?"✅ Ubicación confirmada. ":""}Ya recibimos tu confirmación de este recordatorio para ${row.public_id}.`;
   await tx.query('UPDATE message_outbox SET confirmation_received_at=$2 WHERE id=$1',[row.id,now.toISOString()]);

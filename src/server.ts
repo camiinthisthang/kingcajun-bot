@@ -19,7 +19,9 @@ const server = app.listen(config.PORT, () => {
   if (config.NODE_ENV !== 'production' && config.WHATSAPP_PROVIDER === 'demo') console.log(`Demo WhatsApp: ${config.PUBLIC_BASE_URL}/demo`);
 });
 const bankTimer=setInterval(()=>void pollBankMail(runtime.db).catch(()=>console.error('Bank email check pending')),15000);bankTimer.unref();
-const timer = setInterval(() => void runtime.reminders.runDue(), config.REMINDER_POLL_MS);
+const timer = setInterval(() => void runtime.reminders.runDue().catch(() => {
+  console.error('Reminder processing deferred to the next poll');
+}), config.REMINDER_POLL_MS);
 timer.unref();
 const posTimer=setInterval(()=>void runtime.posTick().catch(()=>console.error('POS synchronization pending; retrying')),2000);
 posTimer.unref();

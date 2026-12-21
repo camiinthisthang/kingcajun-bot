@@ -22,11 +22,25 @@ export function initFinances({root,api,toast}){
  function render(){const {totals:t}=data;$('#finance-period').textContent=periodLabel(data.period.from,data.period.to);$('#finance-in').textContent=money.format(t.inCop);$('#finance-in-note').textContent=`${money.format(t.orderPaymentsCop)} de pedidos · ${money.format(t.otherIncomeCop)} de otros ingresos`;$('#finance-out').textContent=money.format(t.outCop);$('#finance-net').textContent=money.format(t.netCop);
   $('#finance-categories').innerHTML=data.categories.length?data.categories.map(c=>`<div class="finance-line"><span>${esc(c.label)}</span><strong>${money.format(c.amountCop)}</strong></div>`).join(''):'<p>Sin movimientos en estas fechas.</p>';
   $('#finance-days').innerHTML=data.daily.length?`<div class="table-scroll"><table><thead><tr><th>Día</th><th>Entrada</th><th>Salida</th></tr></thead><tbody>${data.daily.map(d=>`<tr><td>${esc(d.date)}</td><td>${money.format(d.inCop)}</td><td>${money.format(d.outCop)}</td></tr>`).join('')}</tbody></table></div>`:'<p>Sin movimientos en estas fechas.</p>';
-  $('#finance-refunds').hidden=!data.refunds.length;$('#finance-refunds').textContent=`Devoluciones pendientes de revisión (todo el historial): ${data.refunds.map(r=>`${r.public_id} · recibido ${money.format(r.received_cop)}`).join('; ')}. No se descuentan como salidas hasta registrar la devolución realizada.`;
+  const refunds=$('#finance-refunds');
+  refunds.hidden=!data.refunds.length;
+  refunds.replaceChildren('Devoluciones pendientes de revisión · todo el historial');
+  for(const r of data.refunds){
+    const line=document.createElement('div');
+    line.textContent=r.public_id+' · '+money.format(r.received_cop);
+    if(r.provider_payment_id){
+      line.append(' · Pago '+r.provider_payment_id+' · ');
+      const link=document.createElement('a');
+      link.href='/delivery-groups?date='+encodeURIComponent(r.service_date)+'#refunds';
+      link.textContent='Revisar movimiento';
+      line.append(link);
+    }
+    refunds.append(line);
+  }
   renderRows();
  }
  function renderRows(){if(!data)return;const q=$('#finance-search').value.toLocaleLowerCase();const rows=data.records.filter(r=>`${r.description} ${r.reference} ${labels[r.category]||r.category}`.toLocaleLowerCase().includes(q));$('#finance-count').textContent=`${rows.length} movimientos · ${data.totals.voidedCount} anulados excluidos de los totales${data.totals.estimatedDateCount?' · Hay pagos antiguos sin fecha de confirmación; se indica la fecha de registro.':''}`;
-  $('#finance-rows').innerHTML=rows.length?rows.map(r=>`<tr class="${r.voided?'finance-voided':''}"><td>${esc(r.date)}${r.date_estimated?'<small>Fecha de registro</small>':''}</td><td><strong>${esc(r.description)}</strong><small>${esc(r.reference)}</small>${['cancelled','expired'].includes(r.order_status)?'<small>Pedido cancelado o expirado · cobro recibido</small>':''}</td><td>${esc(labels[r.category]||({orders:'Cobros de pedidos',marketing:'Marketing'})[r.category])}<small>${({payment:'Pagos verificados',marketing:'Inversión de Marketing',manual:'Registro manual'})[r.source]}</small></td><td class="numeric">${r.direction==='in'?money.format(r.amount_cop):'—'}</td><td class="numeric">${r.direction==='out'?money.format(r.amount_cop):'—'}</td><td>${r.source==='manual'?`<button class="table-action" data-entry="${esc(r.id)}" data-void="${!r.voided}">${r.voided?'Restaurar':'Anular'}</button>`:'Automático'}${r.voided?'<small>Anulado</small>':''}</td></tr>`).join(''):'<tr><td colspan="6">No hay movimientos con estos filtros.</td></tr>';
+  $('#finance-rows').innerHTML=rows.length?rows.map(r=>`<tr class="${r.voided?'finance-voided':''}"><td>${esc(r.date)}${r.date_estimated?'<small>Fecha de registro</small>':''}</td><td><strong>${esc(r.description)}</strong><small>${esc(r.reference)}</small>${['cancelled','expired'].includes(r.order_status)?'<small>Pedido cancelado o expirado · cobro recibido</small>':''}</td><td>${esc(labels[r.category]||({orders:'Cobros de pedidos',review:'Pagos web sin aplicar',marketing:'Marketing'})[r.category])}<small>${({payment:'Pagos verificados',review:'Pago recibido',receipt:'Comprobante registrado',marketing:'Inversión de Marketing',manual:'Registro manual'})[r.source]}</small></td><td class="numeric">${r.direction==='in'?money.format(r.amount_cop):'—'}</td><td class="numeric">${r.direction==='out'?money.format(r.amount_cop):'—'}</td><td>${r.source==='manual'?`<button class="table-action" data-entry="${esc(r.id)}" data-void="${!r.voided}">${r.voided?'Restaurar':'Anular'}</button>`:'Automático'}${r.voided?'<small>Anulado</small>':''}</td></tr>`).join(''):'<tr><td colspan="6">No hay movimientos con estos filtros.</td></tr>';
  }
  $('#finance-search').addEventListener('input',renderRows);
  for(const id of ['finance-from','finance-to'])$('#'+id).addEventListener('change',()=>{all=false;load();});

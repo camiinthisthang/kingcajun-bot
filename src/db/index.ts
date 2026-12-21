@@ -138,6 +138,14 @@ export async function migrateDb(db: Db) {
       WHERE o.referral_code_id = rc.id AND o.referral_code_snapshot IS NULL;`);
     await tx.query(`INSERT INTO schema_migrations (version,name) VALUES (2,'order_referral_snapshot') ON CONFLICT DO NOTHING`);
   });
+  await db.exec(`ALTER TABLE message_outbox ADD COLUMN IF NOT EXISTS website_attempt UUID;
+    ALTER TABLE message_outbox ADD COLUMN IF NOT EXISTS website_window_id UUID;
+    ALTER TABLE message_outbox ADD COLUMN IF NOT EXISTS website_claimed_at TIMESTAMPTZ;
+    ALTER TABLE message_outbox ADD COLUMN IF NOT EXISTS website_dispatched_at TIMESTAMPTZ;
+    CREATE UNIQUE INDEX IF NOT EXISTS website_receipt_attempt ON message_outbox(website_attempt)
+      WHERE website_attempt IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS website_receipt_message ON message_outbox(provider_message_id)
+      WHERE website_dispatched_at IS NOT NULL;`);
   await db.exec(`CREATE TABLE IF NOT EXISTS delivery_date_limits (
   delivery_date DATE PRIMARY KEY,
   capacity INTEGER NOT NULL CHECK (capacity > 0)
