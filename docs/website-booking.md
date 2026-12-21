@@ -69,7 +69,7 @@ A review response includes `capacityHeld`. A payment flagged before expiry keeps
 
 ## Cancel or reschedule
 
-Send `cancellations` with `customerId`, `bookingId`, the current `revision` and a fresh `operationId`. Read the returned disposition.
+Send `cancellations` with `customerId`, `bookingId`, the current `revision`, a fresh `operationId` and `requestedAt`. The trusted website backend records this ISO timestamp when it accepts the cancellation. Preserve it across retries. The scheduler uses it for the six-hour cutoff and checks dispatch and order state at processing time. Older clients that omit it use the scheduler's clock. Read the returned disposition.
 
 | Disposition | Handling |
 | --- | --- |

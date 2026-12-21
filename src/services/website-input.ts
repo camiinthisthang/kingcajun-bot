@@ -45,7 +45,11 @@ const commit = {
 const hold = { ...commit, holdUntil: z.string().datetime({ offset:true }).optional() };
 export const reservation = z.discriminatedUnion('kind', [delivery.extend(hold), pickup.extend(hold)]);
 export const reschedule = replacement.extend(commit);
-export const cancellation = owned.extend({ operationId: identifier });
+export const cancellation = owned.extend({
+  operationId: identifier,
+  requestedAt: z.string().datetime({ offset: true }).optional()
+});
+export type Cancellation = z.infer<typeof cancellation>;
 export const operation = z.object(change).strict();
 export const checkoutScope = { account: label(120), project: digest };
 export const providerReference = z.string().regex(/^[a-zA-Z0-9_-]{1,60}$/);

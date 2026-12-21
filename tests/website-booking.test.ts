@@ -345,6 +345,24 @@ it('does not displace a new hold when payment arrives late, and flags an underpa
   expect((await runtime.db.query("SELECT id FROM message_outbox WHERE kind='order_confirmation'")).rowCount).toBe(0);
 });
 
+it('uses the website acceptance time across a delayed cancellation and a replay', async () => {
+  const { post, order, reserve, read, pay } = await fixture();
+  const first = await reserve(order);
+  await pay(evidence(first));
+  const { bookingId, revision } = await read(first.bookingId);
+  const input = { customerId: order.customerId, operationId: randomUUID(), bookingId, revision };
+  clock('12:32:00');
+  for (const time of ['09:00:00','12:50:00']) {
+    await post('cancellations', { ...input, requestedAt: `2099-11-28T${time}-05:00` }, 409);
+  }
+  const request = { ...input, requestedAt: '2099-11-28T12:30:00.000-05:00' };
+  const cancelled = await post('cancellations', request);
+  expect(cancelled).toMatchObject({status:'cancelled',disposition:'refund_pending'});
+  clock('13:00:00');
+  expect(await post('cancellations', request)).toEqual(cancelled);
+  await post('cancellations', { ...request, requestedAt:'2099-11-28T12:30:00.001-05:00' }, 409);
+});
+
 it('preserves the six-hour cutoff and a single paid replacement without granting a new refund', async () => {
   const { runtime, post, order, reserve, commit, read, pay, cancel } = await fixture();
   const first = await reserve(order);

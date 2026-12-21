@@ -6,6 +6,7 @@ export type CancellationDisposition = 'cancelled' | 'refund_pending' | 'reschedu
 type Channel = 'whatsapp' | 'website';
 type Booking = {
   status: string;
+  created_at: string;
   payment_expires_at: string;
   refund_status: string | null;
   total_cop: number;
@@ -33,10 +34,10 @@ export function requireCancellationChannel(website: boolean, channel: Channel): 
 // The caller verifies ownership and locks scheduled_order_control before any
 // order rows. Dispatch and replacement take that same lock.
 export async function cancelScheduled(
-  tx: DbClient, orderId: string, now: DateTime, channel: Channel
+  tx: DbClient, orderId: string, now: DateTime, channel: Channel, requestedAt: DateTime = now
 ): Promise<CancellationDisposition> {
   const booking = (await tx.query<Booking>(`
-    SELECT o.status, o.payment_expires_at, o.refund_status, o.total_cop, b.kind, b.starts_at,
+    SELECT o.status, o.created_at, o.payment_expires_at, o.refund_status, o.total_cop, b.kind, b.starts_at,
            g.state AS route_state, c.disposition,
            EXISTS (SELECT 1 FROM payments p WHERE p.order_id=o.id AND p.provider='bold') AS website,
            (SELECT COALESCE(sum(p.amount_cop),0)::int FROM payments p
@@ -74,12 +75,18 @@ export async function cancelScheduled(
     cancellationConflict('El equipo debe revisar el monto recibido antes de cancelar este pedido.');
   }
 
+  // Only the refund cutoff uses the time accepted by the website. Dispatch,
+  // elapsed windows and updates above still use the scheduler's current state.
+  if (channel === 'website' && (!requestedAt.isValid || requestedAt > now || requestedAt.toMillis() < Date.parse(booking.created_at))) {
+    cancellationConflict('No pudimos validar la fecha de la solicitud.');
+  }
+  const notice = Date.parse(booking.starts_at) - requestedAt.toMillis();
   const disposition = !booking.paid_cop ? 'cancelled'
     : booking.kind === 'pickup' ? 'pickup_review'
-    : remaining >= 6 * 3_600_000 ? 'refund_pending' : 'reschedule';
+    : notice >= 6 * 3_600_000 ? 'refund_pending' : 'reschedule';
   const at = now.toUTC().toISO();
   await tx.query('INSERT INTO scheduled_cancellations(order_id,disposition,created_at) VALUES($1,$2,$3)',
-    [orderId, disposition, at]);
+    [orderId, disposition, requestedAt.toUTC().toISO()]);
   // Paid pickups remain confirmed until staff resolves the request.
   if (disposition === 'pickup_review') return disposition;
 
